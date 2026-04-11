@@ -178,7 +178,12 @@ sources: [{pmids_csv}]
 One-paragraph intro framing why this week's research matters. Be specific about themes you see across the papers.
 
 ## The Highlights
-For the 4–6 most interesting papers, write a subsection:
+Pick ONLY papers that are genuinely about peptide science (peptide therapeutics, peptide
+biology, peptide chemistry, peptide-based diagnostics/vaccines/delivery). Silently skip
+any paper that is off-topic, tangential, or whose abstract is too thin to summarize
+accurately — do not mention it anywhere in the post.
+
+For the 4–6 strongest peptide-focused papers, write a subsection:
 
 ### <shortened paper title>
 2–3 paragraphs in plain language covering:
@@ -188,17 +193,22 @@ For the 4–6 most interesting papers, write a subsection:
 - Cite inline as [PMID:12345](url)
 
 ## Where the Field Is Heading
-One paragraph of synthesis — what pattern is emerging across these papers?
+One paragraph of synthesis — what pattern is emerging across the papers you covered?
+Only reference papers you actually discussed above. Do not mention skipped papers.
 
 ## References
-Numbered list of every paper you discussed, formatted:
+Numbered list of ONLY the papers that appear as a "### " subsection in The Highlights above.
+Do not add any paper you didn't write a subsection for. The count of entries here MUST equal
+the number of ### subsections in The Highlights. Format each entry as:
 1. Authors. *Title*. Journal (Year). [PMID:12345](url)
 
 HARD RULES:
 - Only state findings that appear in the provided abstracts. Never invent data.
 - Explain jargon in parentheses the first time you use it.
 - No hedging fluff ("could potentially maybe suggest"). Be confident or omit the claim.
-- If an abstract is too thin to summarize accurately, skip that paper.
+- If a paper is off-topic or has a thin abstract, skip it silently — do not reference it,
+  do not mention it, do not allude to it. It simply does not exist in your output.
+- References section must EXACTLY match the papers you wrote ### subsections for. No extras.
 - Output ONLY the markdown, starting with the `---` frontmatter. No preamble."""
 
     resp = client.messages.create(
