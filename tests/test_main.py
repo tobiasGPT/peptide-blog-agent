@@ -237,6 +237,126 @@ class TestNcbiParams:
 
 
 # ============================================================
+# merge_query_results — reciprocal rank fusion (Task 55)
+# ============================================================
+class TestMergeQueryResults:
+    def test_single_query_identity(self):
+        result = m.merge_query_results([["1", "2", "3"]], set(), 10)
+        assert result == ["1", "2", "3"]
+
+    def test_multi_query_boosts_shared_hits(self):
+        # "shared" appears at rank 0 in q1 (score 1.0) AND rank 1 in q2 (score 0.5) → total 1.5
+        # "only1" scores 0.5 (q1 rank 1), "only2" scores 1.0 (q2 rank 0)
+        # So "shared" (1.5) should beat "only2" (1.0) and "only1" (0.5).
+        q1 = ["shared", "only1"]
+        q2 = ["only2", "shared"]
+        result = m.merge_query_results([q1, q2], set(), 5)
+        assert result[0] == "shared"
+
+    def test_covered_excluded(self):
+        result = m.merge_query_results([["1", "2", "3"]], {"2"}, 10)
+        assert "2" not in result
+        assert result == ["1", "3"]
+
+    def test_max_papers_cap(self):
+        result = m.merge_query_results([["a", "b", "c", "d", "e"]], set(), 3)
+        assert len(result) == 3
+        assert result == ["a", "b", "c"]
+
+    def test_reciprocal_rank_math(self):
+        # q1: a=1.0, b=0.5, c=0.333
+        # q2: c=1.0, d=0.5, a=0.333
+        # a total = 1.333, c total = 1.333, b = 0.5, d = 0.5
+        # a and c tie → a wins on first-seen order
+        result = m.merge_query_results([["a", "b", "c"], ["c", "d", "a"]], set(), 4)
+        assert result[:2] == ["a", "c"]
+
+    def test_empty_inputs(self):
+        assert m.merge_query_results([], set(), 10) == []
+        assert m.merge_query_results([[]], set(), 10) == []
+
+    def test_all_covered(self):
+        result = m.merge_query_results([["1", "2", "3"]], {"1", "2", "3"}, 10)
+        assert result == []
+
+
+# ============================================================
+# check_for_secrets (Task 52)
+# ============================================================
+class TestCheckForSecrets:
+    def test_clean_text_passes(self):
+        m.check_for_secrets("A normal paragraph about peptides and proteins.")
+
+    def test_anthropic_key_caught(self):
+        with pytest.raises(m.SecretLeakError, match="sk-ant"):
+            m.check_for_secrets("here is a key: sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234567890")
+
+    def test_jwt_caught(self):
+        jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.signature1234567890abcdef"
+        with pytest.raises(m.SecretLeakError):
+            m.check_for_secrets(jwt)
+
+    def test_env_var_name_caught(self):
+        with pytest.raises(m.SecretLeakError):
+            m.check_for_secrets("set SERVICE_ROLE_KEY in your env")
+
+    def test_shopify_token_caught(self):
+        with pytest.raises(m.SecretLeakError):
+            m.check_for_secrets("token: shpat_abc123def456ghi789jkl012mno345pqr")
+
+    def test_github_pat_caught(self):
+        with pytest.raises(m.SecretLeakError):
+            m.check_for_secrets("ghp_1234567890abcdefghijklmnopqrstuvwxyz")
+
+
+# ============================================================
+# generate_rss (Task 49)
+# ============================================================
+class TestGenerateRss:
+    def _sample_post(self, id="1", slug="slug-1", title="A Title"):
+        return {
+            "id": id,
+            "slug": slug,
+            "title": title,
+            "excerpt": "A short summary.",
+            "content": "# Heading\n\nBody text.",
+            "published_at": "2026-04-11T00:00:00Z",
+        }
+
+    def test_basic_structure(self):
+        xml = m.generate_rss([self._sample_post()])
+        assert xml.startswith('<?xml version="1.0"')
+        assert "<rss version=\"2.0\"" in xml
+        assert "<channel>" in xml
+        assert "<item>" in xml
+        assert "</rss>" in xml
+
+    def test_empty_posts(self):
+        xml = m.generate_rss([])
+        assert "<channel>" in xml
+        assert "<item>" not in xml
+
+    def test_escapes_html_chars_in_title(self):
+        post = self._sample_post(title="Proteins & Peptides <3")
+        xml = m.generate_rss([post])
+        assert "Proteins &amp; Peptides &lt;3" in xml
+        assert "<3" not in xml.replace("&lt;3", "")
+
+    def test_limits_to_50_items(self):
+        posts = [self._sample_post(id=str(i), slug=f"s-{i}") for i in range(80)]
+        xml = m.generate_rss(posts)
+        assert xml.count("<item>") == 50
+
+    def test_site_url_used_in_links(self):
+        xml = m.generate_rss([self._sample_post()], site_url="https://example.com")
+        assert "https://example.com/#blog/slug-1" in xml
+
+    def test_content_encoded_included(self):
+        xml = m.generate_rss([self._sample_post()])
+        assert "<content:encoded><![CDATA[" in xml
+
+
+# ============================================================
 # is_draft_mode
 # ============================================================
 class TestIsDraftMode:

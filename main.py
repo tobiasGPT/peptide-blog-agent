@@ -137,6 +137,37 @@ def fetch_covered_pmids() -> set[str]:
 # =============================================================
 # 2. SEARCH — multi-query, merged, deduped
 # =============================================================
+def merge_query_results(
+    query_results: list[list[str]],
+    covered: set[str],
+    max_papers: int,
+) -> list[str]:
+    """
+    Pure function: merge results from multiple PubMed queries using reciprocal-rank
+    fusion. Pulled out of fetch_pmids so it's unit-testable without network.
+
+      - Each paper's score = sum of (1/(rank+1)) across queries where it appeared.
+      - Papers already in `covered` are excluded entirely.
+      - Ties broken by first-seen order (earlier queries win).
+      - Returns up to `max_papers` PMIDs.
+    """
+    scores: dict[str, float] = {}
+    first_seen_order: list[str] = []
+    for ids in query_results:
+        for rank, pmid in enumerate(ids):
+            if pmid in covered:
+                continue
+            scores[pmid] = scores.get(pmid, 0.0) + 1.0 / (rank + 1)
+            if pmid not in first_seen_order:
+                first_seen_order.append(pmid)
+
+    ranked = sorted(
+        scores.items(),
+        key=lambda kv: (-kv[1], first_seen_order.index(kv[0])),
+    )
+    return [pmid for pmid, _score in ranked[:max_papers]]
+
+
 def fetch_pmids(covered: set[str]) -> list[str]:
     """
     Run every query in SEARCH_QUERIES, union the results, drop anything in `covered`,
@@ -149,10 +180,7 @@ def fetch_pmids(covered: set[str]) -> list[str]:
         f'("{start.strftime("%Y/%m/%d")}"[PDAT] : "{today.strftime("%Y/%m/%d")}"[PDAT])'
     )
 
-    # Collect hits across all queries. Score = (sum of reciprocal ranks across queries).
-    # This rewards papers that show up in multiple searches and still respects relevance.
-    scores: dict[str, float] = {}
-    first_seen_order: list[str] = []
+    per_query_results: list[list[str]] = []
 
     for q in SEARCH_QUERIES:
         term = f"({q}) AND {date_clause}"
@@ -170,25 +198,13 @@ def fetch_pmids(covered: set[str]) -> list[str]:
             )
             r.raise_for_status()
             ids = r.json().get("esearchresult", {}).get("idlist", [])
+            per_query_results.append(ids)
         except Exception as e:
             print(f"    query failed [{q}]: {e}")
             continue
+        time.sleep(0.35)  # NCBI politeness
 
-        for rank, pmid in enumerate(ids):
-            if pmid in covered:
-                continue
-            scores[pmid] = scores.get(pmid, 0.0) + 1.0 / (rank + 1)
-            if pmid not in first_seen_order:
-                first_seen_order.append(pmid)
-        # Be polite between queries
-        time.sleep(0.35)
-
-    # Rank by score desc, then by first-seen order as tiebreaker
-    ranked = sorted(
-        scores.items(),
-        key=lambda kv: (-kv[1], first_seen_order.index(kv[0])),
-    )
-    return [pmid for pmid, _score in ranked[:MAX_PAPERS]]
+    return merge_query_results(per_query_results, covered, MAX_PAPERS)
 
 
 # =============================================================
@@ -352,12 +368,41 @@ class DraftTooThinError(Exception):
     """Raised when Claude's draft is too short or malformed to publish."""
 
 
+class SecretLeakError(Exception):
+    """Raised when a draft contains patterns resembling a secret key."""
+
+
+# Patterns that should NEVER appear in a published post.
+# Each is a quick-rejection test — false positives are acceptable, false negatives aren't.
+_SECRET_PATTERNS = [
+    re.compile(r"sk-ant-[a-zA-Z0-9_-]{20,}"),                    # Anthropic keys
+    re.compile(r"eyJ[a-zA-Z0-9_-]{20,}"),                         # JWT header (matches Supabase service_role, plus any JWT)
+    re.compile(r"shpat_[a-zA-Z0-9]{20,}"),                        # Shopify admin tokens
+    re.compile(r"xox[baprs]-[a-zA-Z0-9-]{10,}"),                  # Slack
+    re.compile(r"ghp_[a-zA-Z0-9]{30,}"),                          # GitHub PATs
+    re.compile(r"AKIA[0-9A-Z]{16}"),                              # AWS access key
+    re.compile(r"SERVICE_ROLE_KEY", re.IGNORECASE),
+    re.compile(r"ANTHROPIC_API_KEY", re.IGNORECASE),
+]
+
+
+def check_for_secrets(text: str) -> None:
+    """Raise SecretLeakError if the text looks like it contains a secret."""
+    for pat in _SECRET_PATTERNS:
+        m = pat.search(text)
+        if m:
+            # Redact the match in the error so logs don't re-leak the value
+            preview = m.group(0)[:6] + "…" + m.group(0)[-4:]
+            raise SecretLeakError(f"draft contains suspected secret matching {pat.pattern!r} ({preview})")
+
+
 def validate_draft(draft: str) -> None:
     """
     Reject obviously broken drafts so they never reach Supabase:
       - must have frontmatter
       - must have at least 3 ### subsections in The Highlights
       - body must be at least 2000 chars
+      - must not contain any secret-like pattern
     """
     meta, body = parse_frontmatter(draft)
     if not meta:
@@ -370,6 +415,9 @@ def validate_draft(draft: str) -> None:
 
     if len(body.strip()) < 2000:
         raise DraftTooThinError(f"body is {len(body.strip())} chars (min 2000)")
+
+    # Defensive: refuse to publish anything that could be a leaked key
+    check_for_secrets(draft)
 
 
 # =============================================================
@@ -469,6 +517,172 @@ def publish_to_supabase(full_markdown: str) -> str | None:
         raise RuntimeError(f"Supabase error {r.status_code}: {r.text}")
     data = r.json()
     return data[0]["id"] if isinstance(data, list) and data else None
+
+
+# =============================================================
+# 6b. RSS FEED — generate and upload to Supabase Storage (Task 49)
+# =============================================================
+# Default site URL for RSS links. Override with BLOG_SITE_URL env var
+# once stack-tracker is hosted somewhere public.
+BLOG_SITE_URL = os.environ.get("BLOG_SITE_URL", "https://stack-tracker.local")
+RSS_FEED_SLUG = "peptide-blog.xml"
+RSS_BUCKET    = "feeds"
+
+
+def _rss_escape(s: str) -> str:
+    return (
+        (s or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def _rfc822(iso_str: str) -> str:
+    """Convert an ISO-8601 timestamp to RFC 822 (required by RSS 2.0)."""
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+    except Exception:
+        dt = datetime.now(timezone.utc)
+    return dt.strftime("%a, %d %b %Y %H:%M:%S +0000")
+
+
+def generate_rss(posts: list[dict], site_url: str = BLOG_SITE_URL) -> str:
+    """
+    Build an RSS 2.0 feed from blog_posts rows. Pure function — unit-testable.
+    `posts` should be ordered newest-first. Expects each post to have
+    id, slug, title, excerpt, content, published_at.
+    """
+    feed_url = f"{site_url.rstrip('/')}/#blog"
+    self_url = f"{site_url.rstrip('/')}/{RSS_FEED_SLUG}"
+    now_rfc822 = datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S +0000")
+
+    items = []
+    for p in posts[:50]:
+        link = f"{site_url.rstrip('/')}/#blog/{p.get('slug') or p.get('id', '')}"
+        title = _rss_escape(p.get("title") or "(untitled)")
+        description = _rss_escape((p.get("excerpt") or "").strip()[:600])
+        body = p.get("content") or ""
+        content = _rss_escape(body[:20000])
+        pub = _rfc822(p.get("published_at") or "")
+        guid = p.get("id") or p.get("slug") or title
+        items.append(
+            "    <item>\n"
+            f"      <title>{title}</title>\n"
+            f"      <link>{link}</link>\n"
+            f"      <guid isPermaLink=\"false\">{_rss_escape(str(guid))}</guid>\n"
+            f"      <pubDate>{pub}</pubDate>\n"
+            f"      <description>{description}</description>\n"
+            f"      <content:encoded><![CDATA[{body[:20000]}]]></content:encoded>\n"
+            "    </item>"
+        )
+
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<rss version="2.0"\n'
+        '     xmlns:atom="http://www.w3.org/2005/Atom"\n'
+        '     xmlns:content="http://purl.org/rss/1.0/modules/content/">\n'
+        "  <channel>\n"
+        "    <title>Peptide Science Weekly</title>\n"
+        f"    <link>{feed_url}</link>\n"
+        "    <description>Weekly roundups of peptide science research, auto-generated from PubMed.</description>\n"
+        "    <language>en</language>\n"
+        f"    <lastBuildDate>{now_rfc822}</lastBuildDate>\n"
+        f'    <atom:link href="{self_url}" rel="self" type="application/rss+xml"/>\n'
+        + "\n".join(items)
+        + "\n  </channel>\n"
+        "</rss>\n"
+    )
+
+
+def _ensure_feeds_bucket() -> None:
+    """Idempotent: create the public `feeds` Storage bucket if it doesn't exist."""
+    if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
+        return
+    headers = {
+        "apikey":        SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+        "Content-Type":  "application/json",
+    }
+    try:
+        # Check if bucket exists. Supabase Storage returns 400 with a 404 body when
+        # the bucket is missing, so we treat both as "proceed to create".
+        r = httpx.get(f"{SUPABASE_URL}/storage/v1/bucket/{RSS_BUCKET}", headers=headers, timeout=15)
+        if r.status_code == 200:
+            return
+        # Create it (idempotent via 409 handling below)
+        r = httpx.post(
+            f"{SUPABASE_URL}/storage/v1/bucket",
+            headers=headers,
+            json={"id": RSS_BUCKET, "name": RSS_BUCKET, "public": True},
+            timeout=15,
+        )
+        if r.status_code >= 300 and r.status_code != 409:
+            print(f"    feeds bucket create failed: {r.status_code} {r.text[:150]}")
+    except Exception as e:
+        print(f"    feeds bucket ensure failed (non-fatal): {e}")
+
+
+def upload_rss_to_supabase(xml: str) -> str | None:
+    """Upload the RSS feed to the `feeds` bucket. Returns public URL on success."""
+    if is_draft_mode():
+        return None
+    if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
+        return None
+    _ensure_feeds_bucket()
+    headers = {
+        "apikey":        SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+        "Content-Type":  "application/rss+xml",
+        "x-upsert":      "true",
+    }
+    try:
+        r = httpx.post(
+            f"{SUPABASE_URL}/storage/v1/object/{RSS_BUCKET}/{RSS_FEED_SLUG}",
+            headers=headers,
+            content=xml.encode("utf-8"),
+            timeout=30,
+        )
+        if r.status_code >= 300:
+            print(f"    RSS upload failed: {r.status_code} {r.text[:150]}")
+            return None
+        return f"{SUPABASE_URL}/storage/v1/object/public/{RSS_BUCKET}/{RSS_FEED_SLUG}"
+    except Exception as e:
+        print(f"    RSS upload failed (non-fatal): {e}")
+        return None
+
+
+def regenerate_rss_feed() -> str | None:
+    """
+    Query all blog_posts, build RSS, upload. Called after a successful publish.
+    Returns the public URL or None on any failure (always non-fatal).
+    """
+    if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
+        return None
+    try:
+        headers = {
+            "apikey":        SUPABASE_SERVICE_ROLE_KEY,
+            "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+        }
+        r = httpx.get(
+            f"{SUPABASE_URL}/rest/v1/blog_posts"
+            "?select=id,slug,title,excerpt,content,published_at"
+            "&order=published_at.desc&limit=50",
+            headers=headers,
+            timeout=30,
+        )
+        r.raise_for_status()
+        posts = r.json() or []
+        xml = generate_rss(posts)
+        # Also save locally as a backup
+        try:
+            Path("feed.xml").write_text(xml, encoding="utf-8")
+        except Exception:
+            pass
+        return upload_rss_to_supabase(xml)
+    except Exception as e:
+        print(f"    RSS regenerate failed (non-fatal): {e}")
+        return None
 
 
 # =============================================================
@@ -598,6 +812,11 @@ def main():
                 run_record["post_id"] = row_id
             else:
                 print("  Supabase   : skipped (credentials not set)")
+
+            # Regenerate RSS feed (non-fatal)
+            feed_url = regenerate_rss_feed()
+            if feed_url:
+                print(f"  RSS feed   : {feed_url}")
 
         run_record["status"] = "success"
         run_record["finished_at"] = datetime.now(timezone.utc).isoformat()
