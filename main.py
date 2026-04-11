@@ -12,8 +12,11 @@ Every HTTP call is wrapped in retry-with-exponential-backoff so a single 503 fro
 PubMed/Anthropic/Supabase doesn't kill a Monday run.
 """
 
+import argparse
+import json
 import os
 import re
+import sys
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
@@ -37,6 +40,15 @@ CONTACT_EMAIL             = os.environ.get("CONTACT_EMAIL", "tobias@viviandco.co
 # Supabase (shared with stack-tracker)
 SUPABASE_URL              = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+
+
+def is_draft_mode() -> bool:
+    """Read DRAFT_MODE from env at call time so CLI flags can flip it at runtime."""
+    return os.environ.get("DRAFT_MODE", "").lower() in ("1", "true", "yes")
+
+# Local run log (last 30 runs, newline-delimited JSON)
+RUN_LOG_PATH              = Path(os.environ.get("RUN_LOG_PATH", "run-log.jsonl"))
+RUN_LOG_KEEP              = 30
 
 EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 
@@ -460,10 +472,29 @@ def publish_to_supabase(full_markdown: str) -> str | None:
 
 
 # =============================================================
-# 7. RUN METADATA — write an agent_runs row (best-effort)
+# 7. RUN METADATA — write an agent_runs row (best-effort) + local JSONL log
 # =============================================================
 def log_run(record: dict) -> None:
-    """Fire-and-forget insert into agent_runs. Never raises — logging should never block a run."""
+    """
+    Persist a run record to (a) Supabase agent_runs and (b) a local JSONL file.
+    Never raises — logging should never block a run.
+    """
+    # (a) Local JSONL log — always written, even in DRAFT_MODE
+    try:
+        lines: list[str] = []
+        if RUN_LOG_PATH.exists():
+            lines = RUN_LOG_PATH.read_text(encoding="utf-8").splitlines()
+        lines.append(json.dumps(record, default=str))
+        # Keep only the most recent N entries
+        if len(lines) > RUN_LOG_KEEP:
+            lines = lines[-RUN_LOG_KEEP:]
+        RUN_LOG_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception as e:
+        print(f"    local run-log failed (non-fatal): {e}")
+
+    # (b) Supabase — skipped in DRAFT_MODE
+    if is_draft_mode():
+        return
     if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
         return
     try:
@@ -480,7 +511,7 @@ def log_run(record: dict) -> None:
             timeout=15,
         )
     except Exception as e:
-        print(f"    run-log failed (non-fatal): {e}")
+        print(f"    supabase run-log failed (non-fatal): {e}")
 
 
 # =============================================================
@@ -548,22 +579,25 @@ def main():
         path = save_post(post)
         print(f"  Saved      : {path}")
 
-        try:
-            row_id = publish_to_supabase(post)
-        except Exception as publish_err:
-            # Supabase publish failed — surface the full markdown into stdout
-            # so Railway's logs hold a recoverable copy of the post.
-            print(f"  Supabase   : PUBLISH FAILED — {publish_err}")
-            print("  ---- unpublished draft start ----")
-            print(post)
-            print("  ---- unpublished draft end ----")
-            raise
-
-        if row_id:
-            print(f"  Supabase   : upserted blog_posts row {row_id}")
-            run_record["post_id"] = row_id
+        if is_draft_mode():
+            print("  Supabase   : skipped (DRAFT_MODE=1)")
         else:
-            print("  Supabase   : skipped (credentials not set)")
+            try:
+                row_id = publish_to_supabase(post)
+            except Exception as publish_err:
+                # Supabase publish failed — surface the full markdown into stdout
+                # so Railway's logs hold a recoverable copy of the post.
+                print(f"  Supabase   : PUBLISH FAILED — {publish_err}")
+                print("  ---- unpublished draft start ----")
+                print(post)
+                print("  ---- unpublished draft end ----")
+                raise
+
+            if row_id:
+                print(f"  Supabase   : upserted blog_posts row {row_id}")
+                run_record["post_id"] = row_id
+            else:
+                print("  Supabase   : skipped (credentials not set)")
 
         run_record["status"] = "success"
         run_record["finished_at"] = datetime.now(timezone.utc).isoformat()
@@ -580,5 +614,38 @@ def main():
         raise
 
 
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        prog="peptide-blog-agent",
+        description="Weekly peptide-science blog agent. PubMed → Claude → Supabase.",
+    )
+    ap.add_argument(
+        "--once", action="store_true",
+        help="Run the pipeline once and exit (default behavior — kept for clarity).",
+    )
+    ap.add_argument(
+        "--draft", action="store_true",
+        help="Draft mode: generate and save locally, but skip Supabase publish.",
+    )
+    ap.add_argument(
+        "--dry-search", action="store_true",
+        help="Only run PubMed search + dedupe, print PMIDs, skip Claude. Costs $0.",
+    )
+    return ap.parse_args()
+
+
 if __name__ == "__main__":
+    args = parse_args()
+    if args.draft:
+        os.environ["DRAFT_MODE"] = "1"
+
+    if args.dry_search:
+        covered = fetch_covered_pmids()
+        print(f"covered: {len(covered)} PMIDs")
+        pmids = fetch_pmids(covered)
+        print(f"new: {len(pmids)} PMIDs")
+        for p in pmids:
+            print(f"  {p}  https://pubmed.ncbi.nlm.nih.gov/{p}/")
+        sys.exit(0)
+
     main()
