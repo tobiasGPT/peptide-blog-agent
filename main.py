@@ -293,7 +293,7 @@ Below are {len(papers)} recent papers from PubMed. Write an engaging, accurate b
 Write the post in this EXACT structure with YAML frontmatter:
 
 ---
-title: "<punchy, specific title — not generic>"
+title: "<MAXIMUM 60 CHARACTERS. Punchy, specific, concrete. One clear hook — not a list. NO colons. NO 'A Week in X' patterns. Examples of good titles: 'Stapling Insulin for Oral Delivery', 'The 2-Charge Cell-Penetrating Peptide', 'Nanodiscs Get a Structural Close-Up'. Examples of bad titles: 'Smarter Peptides, Better Delivery, and Surprising Discoveries', 'This Week in Peptide Science: Multiple Breakthroughs'>"
 date: {today_str}
 tags: [peptides, research, weekly-roundup]
 sources: [{pmids_csv}]
