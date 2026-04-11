@@ -333,7 +333,11 @@ def dedupe_by_title(papers: list[dict]) -> list[dict]:
 # =============================================================
 # 4. WRITE — Claude drafts the blog post
 # =============================================================
-def write_post(papers: list[dict]) -> str:
+def write_post(papers: list[dict]) -> tuple[str, dict]:
+    """
+    Draft a post from the given papers. Returns (markdown, usage_dict) where
+    usage_dict has {"input_tokens", "output_tokens"} from the Anthropic response.
+    """
     client = Anthropic(api_key=ANTHROPIC_API_KEY)
 
     paper_dump = "\n\n---\n\n".join(
@@ -413,7 +417,11 @@ HARD RULES:
         max_tokens=8192,
         messages=[{"role": "user", "content": prompt}],
     )
-    return resp.content[0].text.strip()
+    usage = {
+        "input_tokens":  getattr(resp.usage, "input_tokens", None) if resp.usage else None,
+        "output_tokens": getattr(resp.usage, "output_tokens", None) if resp.usage else None,
+    }
+    return resp.content[0].text.strip(), usage
 
 
 class DraftTooThinError(Exception):
@@ -830,8 +838,10 @@ def main() -> None:
             log_run(run_record)
             return
 
-        post = write_post(papers)
-        print(f"  Claude     : drafted {len(post):,} chars")
+        post, usage = write_post(papers)
+        print(f"  Claude     : drafted {len(post):,} chars (in={usage.get('input_tokens')}, out={usage.get('output_tokens')})")
+        run_record["input_tokens"]  = usage.get("input_tokens")
+        run_record["output_tokens"] = usage.get("output_tokens")
 
         # Reject drafts that are too thin / malformed BEFORE they pollute the DB
         try:
