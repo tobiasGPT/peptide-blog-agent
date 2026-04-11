@@ -334,6 +334,56 @@ class TestCheckForSecrets:
 
 
 # ============================================================
+# dedupe_by_title (Task 80)
+# ============================================================
+class TestDedupeByTitle:
+    def test_no_duplicates_unchanged(self):
+        papers = [
+            {"pmid": "1", "title": "Peptide therapeutics for diabetes"},
+            {"pmid": "2", "title": "Cell-penetrating peptides"},
+        ]
+        assert len(m.dedupe_by_title(papers)) == 2
+
+    def test_exact_dupe_collapsed(self):
+        papers = [
+            {"pmid": "1", "title": "Peptide therapeutics for diabetes"},
+            {"pmid": "2", "title": "Peptide therapeutics for diabetes"},
+        ]
+        assert len(m.dedupe_by_title(papers)) == 1
+
+    def test_case_and_punctuation_insensitive(self):
+        papers = [
+            {"pmid": "1", "title": "Stapling Insulin: a New Approach"},
+            {"pmid": "2", "title": "stapling insulin a new approach"},
+        ]
+        assert len(m.dedupe_by_title(papers)) == 1
+
+    def test_long_prefix_collision(self):
+        papers = [
+            {"pmid": "1", "title": "Discovery of a minimally charged cell penetrating peptide in 2026"},
+            {"pmid": "2", "title": "Discovery of a minimally charged cell penetrating peptide variant"},
+        ]
+        # Share 7+ word prefix → collapsed
+        assert len(m.dedupe_by_title(papers)) == 1
+        assert m.dedupe_by_title(papers)[0]["pmid"] == "1"
+
+    def test_short_titles_not_collapsed(self):
+        papers = [
+            {"pmid": "1", "title": "Peptide A"},
+            {"pmid": "2", "title": "Peptide B"},
+        ]
+        assert len(m.dedupe_by_title(papers)) == 2
+
+    def test_keeps_first_occurrence(self):
+        papers = [
+            {"pmid": "1", "title": "Same title here"},
+            {"pmid": "2", "title": "Same title here"},
+        ]
+        result = m.dedupe_by_title(papers)
+        assert result[0]["pmid"] == "1"
+
+
+# ============================================================
 # generate_rss (Task 49)
 # ============================================================
 class TestGenerateRss:

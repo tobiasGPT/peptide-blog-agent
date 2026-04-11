@@ -78,13 +78,26 @@ OVERFETCH_FACTOR = int(os.environ.get("OVERFETCH_FACTOR", "4"))
 # HTTP with retry
 # =============================================================
 def _request(method: str, url: str, *, attempts: int = 4, timeout: float = 30.0, **kw) -> httpx.Response:
-    """Wrapper for httpx with exponential backoff on network / 5xx errors."""
-    last_exc = None
+    """
+    Wrapper for httpx with exponential backoff on network / 5xx / 429 errors.
+    Respects the Retry-After header when the server provides one.
+    """
+    last_exc: Exception | None = None
     for i in range(attempts):
         try:
             r = httpx.request(method, url, timeout=timeout, **kw)
-            # Retry on 5xx and 429. 4xx (other than 429) are permanent → raise immediately.
             if r.status_code >= 500 or r.status_code == 429:
+                # Honor Retry-After if present (seconds or HTTP-date)
+                retry_after = r.headers.get("retry-after") or r.headers.get("Retry-After")
+                if retry_after and i < attempts - 1:
+                    try:
+                        wait = float(retry_after)
+                    except ValueError:
+                        wait = 1.5 ** i + (0.3 * i)
+                    wait = min(wait, 30.0)  # clamp
+                    print(f"    retry {i + 1}/{attempts - 1} after {wait:.1f}s (Retry-After) — {r.status_code} from {url}")
+                    time.sleep(wait)
+                    continue
                 raise httpx.HTTPStatusError(
                     f"{r.status_code} from {url}", request=r.request, response=r
                 )
@@ -96,7 +109,9 @@ def _request(method: str, url: str, *, attempts: int = 4, timeout: float = 30.0,
             wait = 1.5 ** i + (0.3 * i)
             print(f"    retry {i + 1}/{attempts - 1} after {wait:.1f}s — {type(e).__name__}: {e}")
             time.sleep(wait)
-    raise last_exc  # unreachable but keeps type checker happy
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"unreachable retry path for {url}")
 
 
 def _ncbi_params(extra: dict[str, str]) -> dict[str, str]:
@@ -275,7 +290,44 @@ def fetch_papers(pmids: list[str]) -> list[dict]:
             "abstract": abstract,
             "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
         })
-    return papers
+
+    return dedupe_by_title(papers)
+
+
+def _normalize_title(title: str) -> str:
+    """Lowercase, strip punctuation, collapse whitespace — for fuzzy matching."""
+    t = title.lower()
+    t = re.sub(r"[^\w\s]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def dedupe_by_title(papers: list[dict]) -> list[dict]:
+    """
+    Drop papers whose normalized titles are exact duplicates, or share a 7+ word
+    prefix with an already-seen paper. Keeps the first occurrence (which is the
+    higher-ranked one since papers come in ranked order).
+    """
+    kept: list[dict] = []
+    seen_exact: set[str] = set()
+    seen_prefixes: set[str] = set()
+
+    for p in papers:
+        norm = _normalize_title(p.get("title") or "")
+        if not norm:
+            kept.append(p)
+            continue
+        if norm in seen_exact:
+            continue
+        words = norm.split()
+        if len(words) >= 7:
+            prefix = " ".join(words[:7])
+            if prefix in seen_prefixes:
+                continue
+            seen_prefixes.add(prefix)
+        seen_exact.add(norm)
+        kept.append(p)
+    return kept
 
 
 # =============================================================
@@ -635,6 +687,8 @@ def upload_rss_to_supabase(xml: str) -> str | None:
         "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
         "Content-Type":  "application/rss+xml",
         "x-upsert":      "true",
+        # Cache feed at edge for 1h — feed readers poll frequently, Supabase Storage is billed per request
+        "cache-control": "public, max-age=3600",
     }
     try:
         r = httpx.post(
