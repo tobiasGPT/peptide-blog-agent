@@ -99,8 +99,8 @@ def _request(method: str, url: str, *, attempts: int = 4, timeout: float = 30.0,
     raise last_exc  # unreachable but keeps type checker happy
 
 
-def _ncbi_params(extra: dict) -> dict:
-    p = {"tool": "vivi-peptide-blog", "email": CONTACT_EMAIL, **extra}
+def _ncbi_params(extra: dict[str, str]) -> dict[str, str]:
+    p: dict[str, str] = {"tool": "vivi-peptide-blog", "email": CONTACT_EMAIL, **extra}
     if NCBI_API_KEY:
         p["api_key"] = NCBI_API_KEY
     return p
@@ -141,7 +141,7 @@ def merge_query_results(
     query_results: list[list[str]],
     covered: set[str],
     max_papers: int,
-) -> list[str]:
+) -> list[str]:  # noqa: PLR0915
     """
     Pure function: merge results from multiple PubMed queries using reciprocal-rank
     fusion. Pulled out of fetch_pmids so it's unit-testable without network.
@@ -731,7 +731,7 @@ def log_run(record: dict) -> None:
 # =============================================================
 # MAIN
 # =============================================================
-def main():
+def main() -> None:
     started_at = datetime.now(timezone.utc)
     stamp = started_at.isoformat(timespec="seconds")
     print(f"[{stamp}] Peptide blog agent")
