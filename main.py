@@ -219,12 +219,20 @@ def fetch_papers(pmids: list[str]) -> list[dict]:
             parts.append(f"**{label}:** {text}" if label else text)
         abstract = "\n\n".join(parts).strip()
 
+        # Extract up to 8 authors (was 5) — richer reference lines
         authors = []
-        for a in article.findall(".//AuthorList/Author")[:5]:
+        for a in article.findall(".//AuthorList/Author")[:8]:
             last = a.findtext("LastName") or ""
             initials = a.findtext("Initials") or ""
             if last:
                 authors.append(f"{last} {initials}".strip())
+
+        # DOI (when available) — lets Claude include a DOI link in references
+        doi = ""
+        for aid in article.findall(".//ArticleIdList/ArticleId"):
+            if (aid.get("IdType") or "").lower() == "doi":
+                doi = (aid.text or "").strip()
+                break
 
         if not abstract or len(abstract) < 120:
             continue  # skip shells / letters / errata
@@ -235,6 +243,7 @@ def fetch_papers(pmids: list[str]) -> list[dict]:
             "journal": journal,
             "year": year,
             "authors": authors,
+            "doi": doi,
             "abstract": abstract,
             "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
         })
@@ -252,6 +261,7 @@ def write_post(papers: list[dict]) -> str:
         f"Title: {p['title']}\n"
         f"Journal: {p['journal']} ({p['year']})\n"
         f"Authors: {', '.join(p['authors'])}\n"
+        f"DOI: {p.get('doi') or 'n/a'}\n"
         f"URL: {p['url']}\n"
         f"Abstract:\n{p['abstract']}"
         for p in papers
@@ -324,6 +334,30 @@ HARD RULES:
         messages=[{"role": "user", "content": prompt}],
     )
     return resp.content[0].text.strip()
+
+
+class DraftTooThinError(Exception):
+    """Raised when Claude's draft is too short or malformed to publish."""
+
+
+def validate_draft(draft: str) -> None:
+    """
+    Reject obviously broken drafts so they never reach Supabase:
+      - must have frontmatter
+      - must have at least 3 ### subsections in The Highlights
+      - body must be at least 2000 chars
+    """
+    meta, body = parse_frontmatter(draft)
+    if not meta:
+        raise DraftTooThinError("draft has no frontmatter")
+
+    # Count H3 subsections (the "### " lines under Highlights)
+    h3_count = len(re.findall(r"^###\s+\S", body, flags=re.MULTILINE))
+    if h3_count < 3:
+        raise DraftTooThinError(f"only {h3_count} ### subsections (min 3)")
+
+    if len(body.strip()) < 2000:
+        raise DraftTooThinError(f"body is {len(body.strip())} chars (min 2000)")
 
 
 # =============================================================
@@ -500,10 +534,31 @@ def main():
         post = write_post(papers)
         print(f"  Claude     : drafted {len(post):,} chars")
 
+        # Reject drafts that are too thin / malformed BEFORE they pollute the DB
+        try:
+            validate_draft(post)
+        except DraftTooThinError as e:
+            print(f"  REJECTED   : {e}")
+            # Dump the draft to stdout so it's recoverable from Railway logs
+            print("  ---- rejected draft start ----")
+            print(post)
+            print("  ---- rejected draft end ----")
+            raise
+
         path = save_post(post)
         print(f"  Saved      : {path}")
 
-        row_id = publish_to_supabase(post)
+        try:
+            row_id = publish_to_supabase(post)
+        except Exception as publish_err:
+            # Supabase publish failed — surface the full markdown into stdout
+            # so Railway's logs hold a recoverable copy of the post.
+            print(f"  Supabase   : PUBLISH FAILED — {publish_err}")
+            print("  ---- unpublished draft start ----")
+            print(post)
+            print("  ---- unpublished draft end ----")
+            raise
+
         if row_id:
             print(f"  Supabase   : upserted blog_posts row {row_id}")
             run_record["post_id"] = row_id
