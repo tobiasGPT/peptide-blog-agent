@@ -33,7 +33,7 @@ load_dotenv()
 ANTHROPIC_API_KEY         = os.environ["ANTHROPIC_API_KEY"]
 NCBI_API_KEY              = os.environ.get("NCBI_API_KEY")               # optional, bumps rate limit 3→10 req/s
 MAX_PAPERS                = int(os.environ.get("MAX_PAPERS", "12"))
-LOOKBACK_DAYS             = int(os.environ.get("LOOKBACK_DAYS", "7"))
+LOOKBACK_DAYS             = int(os.environ.get("LOOKBACK_DAYS", "1"))
 POSTS_DIR                 = Path(os.environ.get("POSTS_DIR", "posts"))
 CONTACT_EMAIL             = os.environ.get("CONTACT_EMAIL", "tobias@viviandco.com")
 
@@ -354,7 +354,7 @@ def write_post(papers: list[dict]) -> tuple[str, dict]:
     today_str = datetime.now().strftime("%Y-%m-%d")
     pmids_csv = ", ".join(p["pmid"] for p in papers)
 
-    prompt = f"""You are a science writer specializing in peptide research. Write a weekly blog post covering the latest peptide science papers.
+    prompt = f"""You are a science writer specializing in peptide research. Write a daily blog post covering the latest peptide science papers.
 
 Below are {len(papers)} recent papers from PubMed. Write an engaging, accurate blog post for an educated-but-non-specialist audience (think: informed biohackers, longevity enthusiasts, health startup founders).
 
@@ -367,14 +367,14 @@ Write the post in this EXACT structure with YAML frontmatter:
 ---
 title: "<MAXIMUM 60 CHARACTERS. Punchy, specific, concrete. One clear hook — not a list. NO colons. NO 'A Week in X' patterns. Examples of good titles: 'Stapling Insulin for Oral Delivery', 'The 2-Charge Cell-Penetrating Peptide', 'Nanodiscs Get a Structural Close-Up'. Examples of bad titles: 'Smarter Peptides, Better Delivery, and Surprising Discoveries', 'This Week in Peptide Science: Multiple Breakthroughs'>"
 date: {today_str}
-tags: [peptides, research, weekly-roundup]
+tags: [peptides, research, daily-roundup]
 sources: [{pmids_csv}]
 excerpt: "<one-sentence summary under 240 characters, punchy, third-person, for the blog list view>"
 ---
 
 # <same title>
 
-## This Week in Peptide Science
+## Today in Peptide Science
 One-paragraph intro framing why this week's research matters. Be specific about themes you see across the papers.
 
 ## The Highlights
