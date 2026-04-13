@@ -41,6 +41,14 @@ CONTACT_EMAIL             = os.environ.get("CONTACT_EMAIL", "tobias@viviandco.co
 SUPABASE_URL              = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
 
+# Reddit
+REDDIT_CLIENT_ID     = os.environ.get("REDDIT_CLIENT_ID")
+REDDIT_CLIENT_SECRET = os.environ.get("REDDIT_CLIENT_SECRET")
+REDDIT_USERNAME      = os.environ.get("REDDIT_USERNAME")
+REDDIT_PASSWORD      = os.environ.get("REDDIT_PASSWORD")
+REDDIT_SUBREDDIT     = os.environ.get("REDDIT_SUBREDDIT", "Stackalicious")
+REDDIT_USER_AGENT    = f"stackalicious-bot/1.0 by u/{os.environ.get('REDDIT_USERNAME', 'stackalicious')}"
+
 
 def is_draft_mode() -> bool:
     """Read DRAFT_MODE from env at call time so CLI flags can flip it at runtime."""
@@ -748,6 +756,66 @@ def regenerate_rss_feed() -> str | None:
 
 
 # =============================================================
+# 6c. REDDIT — post the daily roundup to r/Stackalicious (non-fatal)
+# =============================================================
+def _reddit_token() -> str | None:
+    """Exchange username/password for a bearer token via OAuth2 script flow."""
+    if not all([REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET, REDDIT_USERNAME, REDDIT_PASSWORD]):
+        return None
+    r = httpx.post(
+        "https://www.reddit.com/api/v1/access_token",
+        auth=(REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET),
+        data={"grant_type": "password", "username": REDDIT_USERNAME, "password": REDDIT_PASSWORD},
+        headers={"User-Agent": REDDIT_USER_AGENT},
+        timeout=20,
+    )
+    r.raise_for_status()
+    return r.json().get("access_token")
+
+
+def post_to_reddit(title: str, excerpt: str, site_url: str = "https://stackalicious.com") -> str | None:
+    """
+    Submit a self-post to r/Stackalicious linking back to the forum.
+    Returns the Reddit post URL on success, None on any failure (always non-fatal).
+    """
+    try:
+        token = _reddit_token()
+        if not token:
+            print("  Reddit     : skipped (credentials not set)")
+            return None
+
+        body = (
+            f"{excerpt}\n\n"
+            f"---\n"
+            f"*Full post with sources on [Stackalicious]({site_url})*"
+        )
+
+        r = httpx.post(
+            "https://oauth.reddit.com/api/submit",
+            headers={
+                "Authorization": f"bearer {token}",
+                "User-Agent": REDDIT_USER_AGENT,
+            },
+            data={
+                "sr":       REDDIT_SUBREDDIT,
+                "kind":     "self",
+                "title":    title,
+                "text":     body,
+                "nsfw":     False,
+                "resubmit": True,
+            },
+            timeout=20,
+        )
+        r.raise_for_status()
+        data = r.json()
+        url = data.get("json", {}).get("data", {}).get("url")
+        return url
+    except Exception as e:
+        print(f"  Reddit     : failed (non-fatal) — {e}")
+        return None
+
+
+# =============================================================
 # 7. RUN METADATA — write an agent_runs row (best-effort) + local JSONL log
 # =============================================================
 def log_run(record: dict) -> None:
@@ -881,6 +949,15 @@ def main() -> None:
             feed_url = regenerate_rss_feed()
             if feed_url:
                 print(f"  RSS feed   : {feed_url}")
+
+            # Post to r/Stackalicious (non-fatal)
+            meta, _ = parse_frontmatter(post)
+            post_title   = meta.get("title", f"Peptide Roundup — {datetime.now():%Y-%m-%d}")
+            post_excerpt = meta.get("excerpt", "")
+            reddit_url = post_to_reddit(post_title, post_excerpt)
+            if reddit_url:
+                print(f"  Reddit     : {reddit_url}")
+                run_record["reddit_url"] = reddit_url
 
         run_record["status"] = "success"
         run_record["finished_at"] = datetime.now(timezone.utc).isoformat()
