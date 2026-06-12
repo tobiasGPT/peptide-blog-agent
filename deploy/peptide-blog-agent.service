@@ -1,0 +1,26 @@
+[Unit]
+Description=Peptide blog agent — daily PubMed → Claude → fact-check → Supabase run
+# Wait for real network connectivity before firing (the run makes outbound HTTPS calls)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Dedicated unprivileged user — NOT root. Created by deploy.sh.
+User=agent
+Group=agent
+WorkingDirectory=/opt/agents/peptide-blog-agent
+# Secrets live in /opt/agents/peptide-blog-agent/.env (chmod 600, owned by `agent`).
+# main.py calls python-dotenv's load_dotenv(), which picks up ./.env from WorkingDirectory.
+ExecStart=/opt/agents/peptide-blog-agent/.venv/bin/python main.py
+
+# --- Light hardening (safe for this workload; tighten per-agent as needed) ---
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# The agent only needs to write its local backups + run log inside its own dir
+ReadWritePaths=/opt/agents/peptide-blog-agent
+
+# A oneshot triggered by a .timer does not need an [Install] section —
+# you enable the timer, not the service.

@@ -119,10 +119,39 @@ Expected output on a good run:
   Reddit     : https://reddit.com/r/Stackalicious/...
 ```
 
+## Hosting on a VPS (systemd timer)
+
+Because this is a stateless daily cron job, a plain VPS with a systemd timer is a
+clean fit. Files live in `deploy/`. The pattern is **one `.service` + one `.timer`
+per agent** — a single timer does not run multiple agents; each pair is independent
+and they're all visible together via `systemctl list-timers`.
+
+On the box (as a sudo user):
+
+```bash
+git clone https://github.com/tobiasGPT/peptide-blog-agent /tmp/pba
+sudo bash /tmp/pba/deploy/deploy.sh
+# then paste real keys into the .env it created:
+sudo -u agent nano /opt/agents/peptide-blog-agent/.env
+sudo systemctl start peptide-blog-agent.service   # test run now
+journalctl -u peptide-blog-agent.service -f       # watch it
+```
+
+`deploy.sh` is idempotent — re-run it (or `git pull` in `/opt/agents/peptide-blog-agent`
++ `deploy.sh`) to ship updates. It creates an unprivileged `agent` user, builds the
+venv, installs the units, sets the box to UTC, and enables the timer.
+
+Secrets: the agent reads `/opt/agents/peptide-blog-agent/.env` (mode 600, owned by
+`agent`). The Supabase `service_role` key lives only there — never in the repo, never
+committed, never world-readable.
+
+To add another agent later, copy `deploy/peptide-blog-agent.{service,timer}`, rename
+to the new agent, adjust `WorkingDirectory`/`OnCalendar`, and run an equivalent deploy.
+
 ## Railway deployment
 
-Already deployed. Service `peptide-blog-agent` in project `rare-celebration`
-(ID `56676271-f297-4971-b99c-cf64a7e1759f`).
+Originally deployed on Railway. Service `peptide-blog-agent` in project
+`rare-celebration` (ID `56676271-f297-4971-b99c-cf64a7e1759f`).
 
 Schedule is set in `railway.json`:
 ```json
