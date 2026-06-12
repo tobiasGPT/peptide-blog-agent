@@ -4,12 +4,15 @@ Peptide Science Blog Agent
 1. Runs multiple PubMed queries in parallel (peptide therapeutics, CPPs, vaccines, GLP-1, etc.)
 2. Merges + dedupes by PMID, filters out any paper already covered in past posts.
 3. Fetches full abstracts for the top N remaining.
-4. Claude drafts an accessible weekly roundup blog post.
-5. Saves to ./posts/ and upserts into the Supabase `blog_posts` table.
-6. Writes a run record into `agent_runs` so you have a ground-truth log of every execution.
+4. Claude drafts an accessible daily roundup blog post.
+5. A second, cheaper model fact-checks every section against its source abstract;
+   flagged sections are stripped before publish.
+6. Saves to ./posts/ and upserts into the Supabase `blog_posts` table.
+7. Writes a run record into `agent_runs` so you have a ground-truth log of every execution.
+8. Hands off to syndicate.py, which distributes published posts (Reddit) from the DB.
 
 Every HTTP call is wrapped in retry-with-exponential-backoff so a single 503 from
-PubMed/Anthropic/Supabase doesn't kill a Monday run.
+PubMed/Anthropic/Supabase doesn't kill a daily run.
 """
 
 import argparse
@@ -27,6 +30,8 @@ import httpx
 from dotenv import load_dotenv
 from anthropic import Anthropic
 
+import syndicate
+
 load_dotenv()
 
 # ---------- Config ----------
@@ -40,15 +45,6 @@ CONTACT_EMAIL             = os.environ.get("CONTACT_EMAIL", "tobias@viviandco.co
 # Supabase (shared with stack-tracker)
 SUPABASE_URL              = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
-
-# Reddit
-REDDIT_CLIENT_ID     = os.environ.get("REDDIT_CLIENT_ID")
-REDDIT_CLIENT_SECRET = os.environ.get("REDDIT_CLIENT_SECRET")
-REDDIT_USERNAME      = os.environ.get("REDDIT_USERNAME")
-REDDIT_PASSWORD      = os.environ.get("REDDIT_PASSWORD")
-REDDIT_SUBREDDIT     = os.environ.get("REDDIT_SUBREDDIT", "Stackalicious")
-REDDIT_USER_AGENT    = f"stackalicious-bot/1.0 by u/{os.environ.get('REDDIT_USERNAME', 'stackalicious')}"
-
 
 def is_draft_mode() -> bool:
     """Read DRAFT_MODE from env at call time so CLI flags can flip it at runtime."""
@@ -383,7 +379,7 @@ excerpt: "<one-sentence summary under 240 characters, punchy, third-person, for 
 # <same title>
 
 ## Today in Peptide Science
-One-paragraph intro framing why this week's research matters. Be specific about themes you see across the papers.
+One-paragraph intro framing why today's research matters. Be specific about themes you see across the papers.
 
 ## The Highlights
 Pick ONLY papers that are genuinely about peptide science (peptide therapeutics, peptide
@@ -429,7 +425,8 @@ HARD RULES:
         "input_tokens":  getattr(resp.usage, "input_tokens", None) if resp.usage else None,
         "output_tokens": getattr(resp.usage, "output_tokens", None) if resp.usage else None,
     }
-    return resp.content[0].text.strip(), usage
+    text = next((b.text for b in resp.content if b.type == "text"), "")
+    return text.strip(), usage
 
 
 class DraftTooThinError(Exception):
@@ -486,6 +483,139 @@ def validate_draft(draft: str) -> None:
 
     # Defensive: refuse to publish anything that could be a leaked key
     check_for_secrets(draft)
+
+
+# =============================================================
+# 4b. FACT-CHECK — verify each section against its source abstract
+# =============================================================
+FACT_CHECK_MODEL = "claude-haiku-4-5"
+
+_PMID_CITATION_RE = re.compile(r"PMID:\s*(\d+)")
+_H3_BLOCK_RE = re.compile(r"^###\s.*?(?=^###\s|^##\s|\Z)", re.MULTILINE | re.DOTALL)
+_REF_LINE_RE = re.compile(r"^\d+\.\s")
+
+
+def extract_cited_pmids(text: str) -> list[str]:
+    """Ordered, de-duplicated PMIDs cited anywhere in the text."""
+    seen: list[str] = []
+    for m in _PMID_CITATION_RE.finditer(text):
+        if m.group(1) not in seen:
+            seen.append(m.group(1))
+    return seen
+
+
+def remove_sections_for_pmids(markdown: str, bad_pmids: set[str]) -> str:
+    """
+    Drop every ### subsection that cites a flagged PMID, plus its entry in the
+    References list (renumbering what's left). Frontmatter is untouched —
+    rewrite_sources() runs afterwards to bring `sources:` back in sync.
+    """
+    if not bad_pmids:
+        return markdown
+
+    def _keep(block: str) -> bool:
+        return not any(p in bad_pmids for p in extract_cited_pmids(block))
+
+    cleaned = _H3_BLOCK_RE.sub(lambda m: m.group(0) if _keep(m.group(0)) else "", markdown)
+
+    # Rebuild the References list: drop flagged entries, renumber the rest.
+    lines = cleaned.splitlines()
+    out: list[str] = []
+    ref_n = 0
+    in_refs = False
+    for line in lines:
+        if line.startswith("## "):
+            in_refs = "references" in line.lower()
+            ref_n = 0
+        if in_refs and _REF_LINE_RE.match(line):
+            if any(p in bad_pmids for p in extract_cited_pmids(line)):
+                continue
+            ref_n += 1
+            line = _REF_LINE_RE.sub(f"{ref_n}. ", line, count=1)
+        out.append(line)
+    return "\n".join(out)
+
+
+def rewrite_sources(markdown: str, pmids: list[str]) -> str:
+    """Replace the frontmatter `sources:` line with the given PMIDs."""
+    return re.sub(
+        r"^sources:.*$",
+        f"sources: [{', '.join(pmids)}]",
+        markdown,
+        count=1,
+        flags=re.MULTILINE,
+    )
+
+
+def derive_sources_from_body(markdown: str) -> str:
+    """
+    Set frontmatter `sources:` to the PMIDs actually cited in the body, rather
+    than trusting the model to echo the full input list. Papers Claude skipped
+    stay out of the covered-PMID dedupe and remain eligible for future posts.
+    """
+    _, body = parse_frontmatter(markdown)
+    cited = extract_cited_pmids(body)
+    return rewrite_sources(markdown, cited) if cited else markdown
+
+
+def parse_fact_check_response(text: str) -> list[dict]:
+    """
+    Parse the verifier's JSON ({"violations": [{"pmid", "reason"}, ...]}).
+    Tolerates markdown code fences. Raises ValueError on anything unparseable.
+    """
+    t = text.strip()
+    if t.startswith("```"):
+        t = re.sub(r"^```[a-zA-Z]*\n?", "", t)
+        t = re.sub(r"\n?```$", "", t.strip())
+    data = json.loads(t)
+    violations = data.get("violations")
+    if not isinstance(violations, list):
+        raise ValueError(f"unexpected fact-check shape: {text[:200]}")
+    return [v for v in violations if isinstance(v, dict) and v.get("pmid")]
+
+
+def fact_check_post(markdown: str, papers: list[dict]) -> list[dict]:
+    """
+    Second-model verification pass: check every claim in each ### section
+    against the abstract(s) it cites. Returns a list of violations
+    ({"pmid", "reason"}) — empty list means the draft checked out.
+    """
+    abstracts = {p["pmid"]: p for p in papers}
+    _, body = parse_frontmatter(markdown)
+
+    pairs = []
+    for block in _H3_BLOCK_RE.findall(body):
+        cited = [p for p in extract_cited_pmids(block) if p in abstracts]
+        if not cited:
+            continue
+        sources = "\n\n".join(
+            f"[PMID {p}] {abstracts[p]['title']}\n{abstracts[p]['abstract']}"
+            for p in cited
+        )
+        pairs.append(f"=== SECTION ===\n{block.strip()}\n\n=== SOURCE ABSTRACT(S) ===\n{sources}")
+
+    if not pairs:
+        return []
+
+    prompt = f"""You are a meticulous scientific fact-checker. Below are sections from a draft blog post, each paired with the PubMed abstract(s) it cites.
+
+For each section, verify that every specific factual claim (numbers, effect sizes, mechanisms, study populations, conclusions) appears in or is directly supported by the paired abstract. Reasonable paraphrase and simplification for a lay audience are fine — flag only claims that are unsupported by or contradict the abstract.
+
+{chr(10).join(pairs)}
+
+Respond with ONLY this JSON, no other text:
+{{"violations": [{{"pmid": "<pmid of the offending section>", "reason": "<one sentence>"}}]}}
+
+Use an empty violations list if every section checks out."""
+
+    client = Anthropic(api_key=ANTHROPIC_API_KEY)
+    resp = client.messages.create(
+        model=FACT_CHECK_MODEL,
+        max_tokens=2000,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    text = next((b.text for b in resp.content if b.type == "text"), "")
+    return parse_fact_check_response(text)
 
 
 # =============================================================
@@ -630,8 +760,8 @@ def generate_rss(posts: list[dict], site_url: str = BLOG_SITE_URL) -> str:
         link = f"{site_url.rstrip('/')}/#blog/{p.get('slug') or p.get('id', '')}"
         title = _rss_escape(p.get("title") or "(untitled)")
         description = _rss_escape((p.get("excerpt") or "").strip()[:600])
-        body = p.get("content") or ""
-        content = _rss_escape(body[:20000])
+        # "]]>" inside CDATA would terminate the section and break the XML
+        body = (p.get("content") or "")[:20000].replace("]]>", "]]]]><![CDATA[>")
         pub = _rfc822(p.get("published_at") or "")
         guid = p.get("id") or p.get("slug") or title
         items.append(
@@ -641,7 +771,7 @@ def generate_rss(posts: list[dict], site_url: str = BLOG_SITE_URL) -> str:
             f"      <guid isPermaLink=\"false\">{_rss_escape(str(guid))}</guid>\n"
             f"      <pubDate>{pub}</pubDate>\n"
             f"      <description>{description}</description>\n"
-            f"      <content:encoded><![CDATA[{body[:20000]}]]></content:encoded>\n"
+            f"      <content:encoded><![CDATA[{body}]]></content:encoded>\n"
             "    </item>"
         )
 
@@ -651,9 +781,9 @@ def generate_rss(posts: list[dict], site_url: str = BLOG_SITE_URL) -> str:
         '     xmlns:atom="http://www.w3.org/2005/Atom"\n'
         '     xmlns:content="http://purl.org/rss/1.0/modules/content/">\n'
         "  <channel>\n"
-        "    <title>Peptide Science Weekly</title>\n"
+        "    <title>Peptide Science Daily</title>\n"
         f"    <link>{feed_url}</link>\n"
-        "    <description>Weekly roundups of peptide science research, auto-generated from PubMed.</description>\n"
+        "    <description>Daily roundups of peptide science research, auto-generated from PubMed.</description>\n"
         "    <language>en</language>\n"
         f"    <lastBuildDate>{now_rfc822}</lastBuildDate>\n"
         f'    <atom:link href="{self_url}" rel="self" type="application/rss+xml"/>\n'
@@ -756,66 +886,6 @@ def regenerate_rss_feed() -> str | None:
 
 
 # =============================================================
-# 6c. REDDIT — post the daily roundup to r/Stackalicious (non-fatal)
-# =============================================================
-def _reddit_token() -> str | None:
-    """Exchange username/password for a bearer token via OAuth2 script flow."""
-    if not all([REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET, REDDIT_USERNAME, REDDIT_PASSWORD]):
-        return None
-    r = httpx.post(
-        "https://www.reddit.com/api/v1/access_token",
-        auth=(REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET),
-        data={"grant_type": "password", "username": REDDIT_USERNAME, "password": REDDIT_PASSWORD},
-        headers={"User-Agent": REDDIT_USER_AGENT},
-        timeout=20,
-    )
-    r.raise_for_status()
-    return r.json().get("access_token")
-
-
-def post_to_reddit(title: str, excerpt: str, site_url: str = "https://stackalicious.com") -> str | None:
-    """
-    Submit a self-post to r/Stackalicious linking back to the forum.
-    Returns the Reddit post URL on success, None on any failure (always non-fatal).
-    """
-    try:
-        token = _reddit_token()
-        if not token:
-            print("  Reddit     : skipped (credentials not set)")
-            return None
-
-        body = (
-            f"{excerpt}\n\n"
-            f"---\n"
-            f"*Full post with sources on [Stackalicious]({site_url})*"
-        )
-
-        r = httpx.post(
-            "https://oauth.reddit.com/api/submit",
-            headers={
-                "Authorization": f"bearer {token}",
-                "User-Agent": REDDIT_USER_AGENT,
-            },
-            data={
-                "sr":       REDDIT_SUBREDDIT,
-                "kind":     "self",
-                "title":    title,
-                "text":     body,
-                "nsfw":     False,
-                "resubmit": True,
-            },
-            timeout=20,
-        )
-        r.raise_for_status()
-        data = r.json()
-        url = data.get("json", {}).get("data", {}).get("url")
-        return url
-    except Exception as e:
-        print(f"  Reddit     : failed (non-fatal) — {e}")
-        return None
-
-
-# =============================================================
 # 7. RUN METADATA — write an agent_runs row (best-effort) + local JSONL log
 # =============================================================
 def log_run(record: dict) -> None:
@@ -848,12 +918,16 @@ def log_run(record: dict) -> None:
             "Content-Type":  "application/json",
             "Prefer":        "return=minimal",
         }
-        httpx.post(
+        r = httpx.post(
             f"{SUPABASE_URL}/rest/v1/agent_runs",
             headers=headers,
             json=record,
             timeout=15,
         )
+        # PostgREST returns 400 for unknown columns etc. — surface it or the
+        # "ground-truth audit log" silently stays empty.
+        if r.status_code >= 300:
+            print(f"    supabase run-log rejected (non-fatal): {r.status_code} {r.text[:200]}")
     except Exception as e:
         print(f"    supabase run-log failed (non-fatal): {e}")
 
@@ -888,7 +962,7 @@ def main() -> None:
         print(f"  PubMed     : {len(pmids)} new PMIDs after dedupe")
 
         if not pmids:
-            print("  No new papers this week — nothing to draft. Exiting cleanly.")
+            print("  No new papers in the lookback window — nothing to draft. Exiting cleanly.")
             run_record["status"] = "skipped_empty"
             run_record["finished_at"] = datetime.now(timezone.utc).isoformat()
             log_run(run_record)
@@ -911,7 +985,29 @@ def main() -> None:
         run_record["input_tokens"]  = usage.get("input_tokens")
         run_record["output_tokens"] = usage.get("output_tokens")
 
+        # Verification pass: check each section's claims against its abstract,
+        # strip anything the verifier flags. A verifier outage is non-fatal
+        # (logged), but flagged sections never reach the DB.
+        try:
+            violations = fact_check_post(post, papers)
+            run_record["fact_check_violations"] = len(violations)
+            if violations:
+                for v in violations:
+                    print(f"  Fact-check : FLAGGED PMID {v['pmid']} — {v.get('reason', '')}")
+                post = remove_sections_for_pmids(post, {v["pmid"] for v in violations})
+            else:
+                print("  Fact-check : all sections supported by their abstracts")
+        except Exception as e:
+            print(f"  Fact-check : skipped (non-fatal) — {type(e).__name__}: {e}")
+            run_record["fact_check_violations"] = None
+
+        # `sources:` = PMIDs actually cited in the body, so skipped papers
+        # stay eligible for future posts and dedupe doesn't depend on the
+        # model echoing the input list correctly.
+        post = derive_sources_from_body(post)
+
         # Reject drafts that are too thin / malformed BEFORE they pollute the DB
+        # (also catches a post gutted below 3 sections by the fact-check strip)
         try:
             validate_draft(post)
         except DraftTooThinError as e:
@@ -950,11 +1046,9 @@ def main() -> None:
             if feed_url:
                 print(f"  RSS feed   : {feed_url}")
 
-            # Post to r/Stackalicious (non-fatal)
-            meta, _ = parse_frontmatter(post)
-            post_title   = meta.get("title", f"Peptide Roundup — {datetime.now():%Y-%m-%d}")
-            post_excerpt = meta.get("excerpt", "")
-            reddit_url = post_to_reddit(post_title, post_excerpt)
+            # Distribution (Reddit etc.) is a separate job that reads from
+            # blog_posts, so a channel failure never couples with publishing.
+            reddit_url = syndicate.syndicate_latest()
             if reddit_url:
                 print(f"  Reddit     : {reddit_url}")
                 run_record["reddit_url"] = reddit_url
@@ -977,7 +1071,7 @@ def main() -> None:
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         prog="peptide-blog-agent",
-        description="Weekly peptide-science blog agent. PubMed → Claude → Supabase.",
+        description="Daily peptide-science blog agent. PubMed → Claude → fact-check → Supabase.",
     )
     ap.add_argument(
         "--once", action="store_true",

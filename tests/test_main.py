@@ -10,6 +10,7 @@ the utilities that are easy to get wrong silently.
 """
 
 import os
+import re
 import sys
 import pytest
 
@@ -21,6 +22,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 os.environ.setdefault("ANTHROPIC_API_KEY", "dummy-for-tests")
 
 import main as m  # noqa: E402
+import syndicate  # noqa: E402
 
 
 # ============================================================
@@ -428,6 +430,148 @@ class TestGenerateRss:
     def test_content_encoded_included(self):
         xml = m.generate_rss([self._sample_post()])
         assert "<content:encoded><![CDATA[" in xml
+
+    def test_cdata_terminator_in_body_escaped(self):
+        post = self._sample_post()
+        post["content"] = "before ]]> after"
+        xml = m.generate_rss([post])
+        # The raw terminator must not survive inside the CDATA section
+        assert "before ]]> after" not in xml
+        assert "before ]]]]><![CDATA[> after" in xml
+
+
+# ============================================================
+# extract_cited_pmids / rewrite_sources / derive_sources_from_body
+# ============================================================
+class TestCitedPmids:
+    def test_extracts_ordered_unique(self):
+        text = "See [PMID:111](u) and [PMID:222](u), again [PMID:111](u)."
+        assert m.extract_cited_pmids(text) == ["111", "222"]
+
+    def test_empty(self):
+        assert m.extract_cited_pmids("no citations here") == []
+
+    def test_rewrite_sources_replaces_line(self):
+        md = "---\ntitle: x\nsources: [1, 2, 3]\n---\n\nbody"
+        out = m.rewrite_sources(md, ["4", "5"])
+        meta, _ = m.parse_frontmatter(out)
+        assert meta["sources"] == ["4", "5"]
+
+    def test_derive_sources_uses_body_citations_only(self):
+        md = (
+            "---\ntitle: x\nsources: [1, 2, 3, 4, 5]\n---\n\n"
+            "### Paper one\n\nResults [PMID:1](u).\n\n"
+            "### Paper two\n\nResults [PMID:3](u).\n"
+        )
+        meta, _ = m.parse_frontmatter(m.derive_sources_from_body(md))
+        assert meta["sources"] == ["1", "3"]
+
+    def test_derive_sources_no_citations_unchanged(self):
+        md = "---\ntitle: x\nsources: [1, 2]\n---\n\nNo citations."
+        assert m.derive_sources_from_body(md) == md
+
+
+# ============================================================
+# remove_sections_for_pmids
+# ============================================================
+class TestRemoveSections:
+    def _draft(self):
+        return """---
+title: x
+sources: [1, 2, 3]
+---
+
+# Title
+
+## The Highlights
+
+### Paper one
+
+Good claims [PMID:1](u).
+
+### Paper two
+
+Bad claims [PMID:2](u).
+
+### Paper three
+
+Good claims [PMID:3](u).
+
+## References
+
+1. A. *One*. J (2026). [PMID:1](u)
+2. B. *Two*. J (2026). [PMID:2](u)
+3. C. *Three*. J (2026). [PMID:3](u)
+"""
+
+    def test_no_flags_unchanged(self):
+        assert m.remove_sections_for_pmids(self._draft(), set()) == self._draft()
+
+    def test_flagged_section_removed(self):
+        out = m.remove_sections_for_pmids(self._draft(), {"2"})
+        assert "Paper two" not in out
+        assert "Bad claims" not in out
+        assert "Paper one" in out
+        assert "Paper three" in out
+
+    def test_reference_removed_and_renumbered(self):
+        out = m.remove_sections_for_pmids(self._draft(), {"2"})
+        assert "*Two*" not in out
+        assert "1. A. *One*" in out
+        # The third reference moves up to slot 2
+        assert "2. C. *Three*" in out
+
+    def test_section_count_drops(self):
+        out = m.remove_sections_for_pmids(self._draft(), {"1", "3"})
+        h3 = len(re.findall(r"^###\s", out, flags=re.MULTILINE))
+        assert h3 == 1
+
+
+# ============================================================
+# parse_fact_check_response
+# ============================================================
+class TestParseFactCheck:
+    def test_clean_json(self):
+        out = m.parse_fact_check_response('{"violations": [{"pmid": "1", "reason": "r"}]}')
+        assert out == [{"pmid": "1", "reason": "r"}]
+
+    def test_empty_violations(self):
+        assert m.parse_fact_check_response('{"violations": []}') == []
+
+    def test_code_fenced_json(self):
+        out = m.parse_fact_check_response('```json\n{"violations": []}\n```')
+        assert out == []
+
+    def test_garbage_raises(self):
+        with pytest.raises(Exception):
+            m.parse_fact_check_response("I think everything looks fine!")
+
+    def test_missing_violations_key_raises(self):
+        with pytest.raises(ValueError):
+            m.parse_fact_check_response('{"ok": true}')
+
+    def test_entries_without_pmid_dropped(self):
+        out = m.parse_fact_check_response('{"violations": [{"reason": "no pmid"}, {"pmid": "9"}]}')
+        assert out == [{"pmid": "9"}]
+
+
+# ============================================================
+# syndicate.extract_reddit_submit_url
+# ============================================================
+class TestRedditSubmitUrl:
+    def test_success(self):
+        data = {"json": {"errors": [], "data": {"url": "https://reddit.com/r/x/1"}}}
+        assert syndicate.extract_reddit_submit_url(data) == "https://reddit.com/r/x/1"
+
+    def test_http_200_with_errors_raises(self):
+        # Reddit returns 200 with errors in the body — must not be a "success"
+        data = {"json": {"errors": [["RATELIMIT", "you are doing that too much", "ratelimit"]]}}
+        with pytest.raises(RuntimeError, match="RATELIMIT"):
+            syndicate.extract_reddit_submit_url(data)
+
+    def test_missing_url_raises(self):
+        with pytest.raises(RuntimeError, match="missing post URL"):
+            syndicate.extract_reddit_submit_url({"json": {"errors": [], "data": {}}})
 
 
 # ============================================================
