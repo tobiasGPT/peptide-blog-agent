@@ -148,6 +148,45 @@ committed, never world-readable.
 To add another agent later, copy `deploy/peptide-blog-agent.{service,timer}`, rename
 to the new agent, adjust `WorkingDirectory`/`OnCalendar`, and run an equivalent deploy.
 
+## RAG Q&A over posts (vector search)
+
+A retrieval layer lets the site answer questions grounded in the published posts,
+with citations, refusing when the corpus doesn't cover something. It lives in
+Supabase (no separate vector DB — `pgvector` on the existing Postgres) plus two
+Edge Functions. See `migrations/2026-06-14_rag_post_chunks.sql` and
+`supabase/functions/`.
+
+Pieces:
+- **`post_chunks` table** — each post split into ~800-token passages with a
+  Voyage `voyage-3.5` embedding (1024-dim), HNSW cosine index.
+- **`embed-posts` function** (admin) — chunks + embeds posts into `post_chunks`.
+- **`ask` function** (public) — embeds a question, retrieves top passages via
+  `match_post_chunks`, and has Claude Sonnet 4.6 answer from only those passages.
+
+Setup (once):
+1. Set the Edge Function secrets (never commit these):
+   ```bash
+   supabase secrets set VOYAGE_API_KEY=...   ANTHROPIC_API_KEY=sk-ant-...
+   ```
+   (`SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` are injected automatically.)
+2. Backfill embeddings for existing posts:
+   ```bash
+   curl -X POST "$SUPABASE_URL/functions/v1/embed-posts" \
+     -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+     -H "content-type: application/json" -d '{"force": true}'
+   ```
+3. Keep it fresh: have the daily agent POST `{"post_id": "<new row id>"}` to
+   `embed-posts` after each publish (or re-run the backfill on a schedule).
+
+Frontend call:
+```js
+const { data } = await supabase.functions.invoke("ask", { body: { question } });
+// data => { answer, sources: [{ title, slug, similarity }] }
+```
+
+> ⚠️ Before making `ask` public, add rate limiting / abuse protection — it spends
+> Voyage + Anthropic tokens per call and the anon key is shipped to browsers.
+
 ## Railway deployment
 
 Originally deployed on Railway. Service `peptide-blog-agent` in project
