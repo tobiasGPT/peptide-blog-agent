@@ -932,6 +932,40 @@ def log_run(record: dict) -> None:
         print(f"    supabase run-log failed (non-fatal): {e}")
 
 
+def embed_post(post_id: str) -> None:
+    """
+    Trigger the RAG `embed-posts` edge function for one freshly-published post so
+    vector search (the public `ask` Q&A function) stays current the same day.
+
+    Best-effort: a failure here NEVER blocks a publish. embed-posts is
+    idempotent, so a later backfill / re-run picks up anything missed.
+
+    NOTE: embed-posts runs with verify_jwt=true and checks the service_role
+    claim, so SUPABASE_SERVICE_ROLE_KEY must be the *legacy* service_role JWT
+    (eyJ…) — a new sb_secret_… key is not a JWT and will be rejected.
+    """
+    if is_draft_mode():
+        return
+    if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
+        return
+    try:
+        r = httpx.post(
+            f"{SUPABASE_URL}/functions/v1/embed-posts",
+            headers={
+                "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+                "Content-Type":  "application/json",
+            },
+            json={"post_id": post_id},
+            timeout=60,
+        )
+        if r.status_code >= 300:
+            print(f"    RAG embed rejected (non-fatal): {r.status_code} {r.text[:200]}")
+        else:
+            print(f"    RAG embed  : {r.text[:200]}")
+    except Exception as e:
+        print(f"    RAG embed failed (non-fatal): {e}")
+
+
 # =============================================================
 # MAIN
 # =============================================================
@@ -1038,6 +1072,8 @@ def main() -> None:
             if row_id:
                 print(f"  Supabase   : upserted blog_posts row {row_id}")
                 run_record["post_id"] = row_id
+                # Keep the RAG index current so the new post is searchable today.
+                embed_post(row_id)
             else:
                 print("  Supabase   : skipped (credentials not set)")
 
