@@ -31,6 +31,7 @@ from dotenv import load_dotenv
 from anthropic import Anthropic
 
 import syndicate
+from signals import collect_signals, format_signals_for_prompt
 
 load_dotenv()
 
@@ -337,9 +338,10 @@ def dedupe_by_title(papers: list[dict]) -> list[dict]:
 # =============================================================
 # 4. WRITE — Claude drafts the blog post
 # =============================================================
-def write_post(papers: list[dict]) -> tuple[str, dict]:
+def write_post(papers: list[dict], signals: dict | None = None) -> tuple[str, dict]:
     """
-    Draft a post from the given papers. Returns (markdown, usage_dict) where
+    Draft a post from the given papers, optionally informed by community signals
+    from opencli (Reddit/arXiv/Substack). Returns (markdown, usage_dict) where
     usage_dict has {"input_tokens", "output_tokens"} from the Anthropic response.
     """
     client = Anthropic(api_key=ANTHROPIC_API_KEY)
@@ -358,6 +360,13 @@ def write_post(papers: list[dict]) -> tuple[str, dict]:
     today_str = datetime.now().strftime("%Y-%m-%d")
     pmids_csv = ", ".join(p["pmid"] for p in papers)
 
+    signals_block = format_signals_for_prompt(signals or {})
+    signals_section = (
+        f"\n=== COMMUNITY + ADJACENT SIGNALS (context only — weave in briefly if any directly relate to the papers above; otherwise SILENTLY IGNORE) ===\n"
+        f"{signals_block}"
+        f"=== END SIGNALS ===\n"
+    ) if signals_block else ""
+
     prompt = f"""You are a science writer specializing in peptide research. Write a daily blog post covering the latest peptide science papers.
 
 Below are {len(papers)} recent papers from PubMed. Write an engaging, accurate blog post for an educated-but-non-specialist audience (think: informed biohackers, longevity enthusiasts, health startup founders).
@@ -365,7 +374,7 @@ Below are {len(papers)} recent papers from PubMed. Write an engaging, accurate b
 === PAPERS ===
 {paper_dump}
 === END PAPERS ===
-
+{signals_section}
 Write the post in this EXACT structure with YAML frontmatter:
 
 ---
@@ -414,7 +423,12 @@ HARD RULES:
   do not mention it, do not allude to it. It simply does not exist in your output.
 - References section must EXACTLY match the papers you wrote ### subsections for. No extras.
 - The `excerpt:` field in frontmatter is MANDATORY and must be under 240 characters.
-- Output ONLY the markdown, starting with the `---` frontmatter. No preamble."""
+- Output ONLY the markdown, starting with the `---` frontmatter. No preamble.
+- SIGNALS USE: if a community discussion, preprint, or adjacent commentary from the SIGNALS
+  section directly relates to a paper you're covering, you MAY add one short sentence to the
+  "Where the Field Is Heading" synthesis acknowledging it (e.g., "Community discussion on
+  r/Peptides this week echoes this concern"). Do NOT cite signals in References (References
+  is PubMed-only). Do NOT force signals in — if nothing relates, ignore them silently."""
 
     resp = client.messages.create(
         model="claude-sonnet-4-6",
@@ -1014,7 +1028,8 @@ def main() -> None:
             log_run(run_record)
             return
 
-        post, usage = write_post(papers)
+        signals = collect_signals()
+        post, usage = write_post(papers, signals)
         print(f"  Claude     : drafted {len(post):,} chars (in={usage.get('input_tokens')}, out={usage.get('output_tokens')})")
         run_record["input_tokens"]  = usage.get("input_tokens")
         run_record["output_tokens"] = usage.get("output_tokens")
