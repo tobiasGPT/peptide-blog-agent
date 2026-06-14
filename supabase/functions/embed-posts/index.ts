@@ -62,9 +62,26 @@ async function voyageEmbed(texts: string[], inputType: "document" | "query"): Pr
   return json.data.sort((a: any, b: any) => a.index - b.index).map((d: any) => d.embedding);
 }
 
+// verify_jwt=true already validates the token's signature + expiry before this
+// runs, so trusting the decoded role claim is safe. Robust against key rotation
+// and the legacy-vs-new key formats (exact string match is too brittle).
+function isServiceRole(req: Request): boolean {
+  const token = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
+  if (!token) return false;
+  if (SERVICE_KEY && token === SERVICE_KEY) return true;
+  try {
+    const part = token.split(".")[1];
+    if (!part) return false;
+    const payload = JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/")));
+    return payload.role === "service_role";
+  } catch {
+    return false;
+  }
+}
+
 Deno.serve(async (req) => {
   try {
-    if (req.headers.get("Authorization") !== `Bearer ${SERVICE_KEY}`) {
+    if (!isServiceRole(req)) {
       return Response.json({ error: "unauthorized (service-role key required)" }, { status: 401 });
     }
     if (!VOYAGE_API_KEY) {
