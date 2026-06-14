@@ -64,9 +64,25 @@ Deno.serve(async (req) => {
       return json({ error: "provide a 'question' string between 3 and 1000 characters" }, 400);
     }
 
+    const supabase = createClient(SUPABASE_URL, SERVICE_KEY);
+
+    // Rate limit BEFORE spending Voyage + Anthropic tokens. The anon key ships
+    // in the browser, so `ask` is effectively public. ask_rate_check enforces a
+    // per-IP cap AND a global cap — the global cap protects the token budget
+    // even if a caller spoofs X-Forwarded-For to dodge the per-IP limit.
+    const clientIp = (req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim()
+      || (req.headers.get("x-real-ip") ?? "").trim();
+    try {
+      const { data: allowed, error: rlErr } = await supabase.rpc("ask_rate_check", { p_ip: clientIp });
+      if (!rlErr && allowed === false) {
+        return json({ error: "Rate limit exceeded — please wait a bit before asking again." }, 429);
+      }
+      // On rlErr we fail open: the match_post_chunks call below also needs the
+      // DB, so a genuine outage still surfaces as a 500 rather than silent spend.
+    } catch (_e) { /* fail open */ }
+
     const queryEmbedding = await voyageEmbed(question);
 
-    const supabase = createClient(SUPABASE_URL, SERVICE_KEY);
     const { data: matches, error } = await supabase.rpc("match_post_chunks", {
       query_embedding: queryEmbedding,
       match_count: TOP_K,
