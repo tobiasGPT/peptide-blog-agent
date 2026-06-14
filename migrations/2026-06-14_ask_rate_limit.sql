@@ -24,6 +24,11 @@ alter table rate_limit_counters enable row level security;
 -- Fixed-window counters: simple, atomic (insert .. on conflict .. returning),
 -- and self-cleaning. Each policy increments its own counter; a request is
 -- allowed only if every policy is still under its max.
+-- Policy order matters: per-IP rules come FIRST, then the global backstop. The
+-- loop denies (returns) on the first breached policy WITHOUT incrementing the
+-- later counters — so an over-limit IP never bumps the shared global bucket.
+-- (If denied requests counted toward `global`, a single abuser at ~100 req/min
+-- would drain the global minute budget and 429 every other visitor.)
 create or replace function ask_rate_check(p_ip text)
 returns boolean
 language plpgsql
@@ -31,11 +36,11 @@ security definer
 set search_path = public
 as $$
 declare
-  v_ip  text    := 'ip:' || coalesce(nullif(trim(p_ip), ''), 'unknown');
-  v_ok  boolean := true;
+  v_ip  text := 'ip:' || coalesce(nullif(trim(p_ip), ''), 'unknown');
   pol   record;
   v_win_start timestamptz;
   v_count     int;
+  v_first_of_hour boolean := false;
 begin
   for pol in
     select * from (values
@@ -51,15 +56,23 @@ begin
     on conflict (bucket, window_start)
     do update set count = rate_limit_counters.count + 1
     returning count into v_count;
+
+    if pol.scope = 'global' and pol.win = 3600 and v_count = 1 then
+      v_first_of_hour := true;  -- gate cleanup to ~once/hour, off the hot path
+    end if;
+
+    -- Deny the moment any policy is exceeded, BEFORE touching later counters.
     if v_count > pol.max then
-      v_ok := false;
+      return false;
     end if;
   end loop;
 
-  -- Opportunistic cleanup: keep the table tiny. Cheap at blog-scale traffic and
-  -- bounded by the window index; nothing older than the largest window matters.
-  delete from rate_limit_counters where window_start < now() - interval '2 hours';
+  -- Cleanup runs at most once per hour (first request of a new hour window),
+  -- so a delete never sits on the per-request hot path.
+  if v_first_of_hour then
+    delete from rate_limit_counters where window_start < now() - interval '2 hours';
+  end if;
 
-  return v_ok;
+  return true;
 end;
 $$;

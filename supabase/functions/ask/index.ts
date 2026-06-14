@@ -48,7 +48,7 @@ async function voyageEmbed(text: string): Promise<number[]> {
 const SYSTEM = `You answer questions about peptide research using ONLY the numbered SOURCES provided (passages from a research blog).
 Rules:
 - Use only information in the SOURCES. Never use outside knowledge or fill gaps from memory.
-- Cite inline as [1], [2], … matching the source numbers.
+- Cite inline as [1], [2], … matching the source numbers. Do NOT add a references or footnotes section, and never output a line of the form "[n]: ...".
 - If the SOURCES do not answer the question, say so plainly — do not guess.
 - This is a research summary, not medical advice. Do not give dosing, protocols, or personal medical recommendations; if asked, say that is outside what these research summaries cover.
 - Be concise and specific; lead with the answer.`;
@@ -63,23 +63,39 @@ Deno.serve(async (req) => {
     if (!question || typeof question !== "string" || question.trim().length < 3 || question.length > 1000) {
       return json({ error: "provide a 'question' string between 3 and 1000 characters" }, 400);
     }
+    // .length is UTF-16 code units; also bound raw bytes so multibyte scripts
+    // can't smuggle ~3x the intended size into the embed + prompt.
+    if (new TextEncoder().encode(question).length > 4000) {
+      return json({ error: "question is too long" }, 400);
+    }
 
     const supabase = createClient(SUPABASE_URL, SERVICE_KEY);
 
-    // Rate limit BEFORE spending Voyage + Anthropic tokens. The anon key ships
-    // in the browser, so `ask` is effectively public. ask_rate_check enforces a
-    // per-IP cap AND a global cap — the global cap protects the token budget
-    // even if a caller spoofs X-Forwarded-For to dodge the per-IP limit.
-    const clientIp = (req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim()
-      || (req.headers.get("x-real-ip") ?? "").trim();
+    // Real client IP for the per-IP limit. cf-connecting-ip is set by the edge
+    // and is NOT client-settable; otherwise use the LAST x-forwarded-for hop
+    // (the gateway appends the real IP, so the FIRST token is attacker-spoofed).
+    // If none, a random id keeps header-less callers in separate buckets (the
+    // global cap still governs them) instead of one shared "unknown".
+    const xff = (req.headers.get("x-forwarded-for") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    const clientIp = (req.headers.get("cf-connecting-ip") ?? "").trim()
+      || (xff.length ? xff[xff.length - 1] : "")
+      || (req.headers.get("x-real-ip") ?? "").trim()
+      || crypto.randomUUID();
+
+    // Rate limit BEFORE spending Voyage + Anthropic tokens. Fail CLOSED: if the
+    // limiter's verdict is unknown we refuse the expensive downstream calls
+    // rather than silently disabling the cap (an attacker could otherwise error
+    // the limiter to flip the endpoint into unmetered spend).
     try {
       const { data: allowed, error: rlErr } = await supabase.rpc("ask_rate_check", { p_ip: clientIp });
-      if (!rlErr && allowed === false) {
-        return json({ error: "Rate limit exceeded — please wait a bit before asking again." }, 429);
+      if (rlErr || allowed === false) {
+        return rlErr
+          ? json({ error: "Rate limiter temporarily unavailable — please try again shortly." }, 503)
+          : json({ error: "Rate limit exceeded — please wait a bit before asking again." }, 429);
       }
-      // On rlErr we fail open: the match_post_chunks call below also needs the
-      // DB, so a genuine outage still surfaces as a 500 rather than silent spend.
-    } catch (_e) { /* fail open */ }
+    } catch (_e) {
+      return json({ error: "Rate limiter temporarily unavailable — please try again shortly." }, 503);
+    }
 
     const queryEmbedding = await voyageEmbed(question);
 
@@ -124,6 +140,13 @@ Deno.serve(async (req) => {
       if (seen.has(m.post_id)) continue;
       seen.add(m.post_id);
       sources.push({ title: m.title, slug: m.slug, similarity: Math.round(m.similarity * 1000) / 1000 });
+    }
+
+    if (!answer) {
+      // Anthropic returned no text but we have real matches — keep the sources
+      // and a clear message instead of letting the UI fall back to the
+      // "no research" string above a populated source list.
+      return json({ answer: "I found related research but couldn't summarize it — see the sources below.", sources });
     }
 
     return json({ answer, sources });

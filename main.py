@@ -956,7 +956,7 @@ def embed_post(post_id: str) -> None:
                 "Content-Type":  "application/json",
             },
             json={"post_id": post_id},
-            timeout=60,
+            timeout=30,
         )
         if r.status_code >= 300:
             print(f"    RAG embed rejected (non-fatal): {r.status_code} {r.text[:200]}")
@@ -1072,8 +1072,6 @@ def main() -> None:
             if row_id:
                 print(f"  Supabase   : upserted blog_posts row {row_id}")
                 run_record["post_id"] = row_id
-                # Keep the RAG index current so the new post is searchable today.
-                embed_post(row_id)
             else:
                 print("  Supabase   : skipped (credentials not set)")
 
@@ -1088,6 +1086,11 @@ def main() -> None:
             if reddit_url:
                 print(f"  Reddit     : {reddit_url}")
                 run_record["reddit_url"] = reddit_url
+
+            # Embed LAST so a slow Voyage embed never delays RSS / syndication
+            # (kept off the critical path; idempotent + best-effort).
+            if row_id:
+                embed_post(row_id)
 
         run_record["status"] = "success"
         run_record["finished_at"] = datetime.now(timezone.utc).isoformat()
