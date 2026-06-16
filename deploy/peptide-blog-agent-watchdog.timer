@@ -1,0 +1,14 @@
+[Unit]
+Description=Run the peptide-blog-agent dead-man's-switch every 6h
+
+[Timer]
+# Every 6h at :30 past, pinned to UTC (same host-clock-safe approach as the run
+# timer — the box is shared with redlineai.ae). The :30 offset keeps the 06:00
+# check from racing the 06:00 daily run; with a 26h threshold there is ample
+# margin even if a check lands mid-run.
+OnCalendar=*-*-* 00/6:30:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

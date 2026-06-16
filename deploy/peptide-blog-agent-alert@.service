@@ -1,0 +1,18 @@
+[Unit]
+Description=Send a failure alert for %i (peptide-blog-agent observability)
+# Templated unit: the instance name (%i) is the failed unit, e.g.
+#   peptide-blog-agent-alert@peptide-blog-agent.service
+#   peptide-blog-agent-alert@peptide-blog-agent-watchdog.service
+# Wired from OnFailure=peptide-blog-agent-alert@%n.service on the units above.
+
+[Service]
+Type=oneshot
+User=agent
+Group=agent
+WorkingDirectory=/opt/agents/peptide-blog-agent
+# Pull ALERT_WEBHOOK_URL from the agent's .env if it exists. Leading '-' makes
+# the file optional so a missing .env never blocks the alert itself.
+EnvironmentFile=-/opt/agents/peptide-blog-agent/.env
+ExecStart=/opt/agents/peptide-blog-agent/deploy/alert.sh %i
+
+# This unit has NO OnFailure= of its own — alerting must not recurse.

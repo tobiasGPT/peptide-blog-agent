@@ -61,11 +61,18 @@ chmod 600 "${APP_DIR}/.env"
 echo "==> Fixing ownership"
 chown -R "${AGENT_USER}:${AGENT_USER}" "${APP_DIR}"
 
-echo "==> Installing systemd units"
-install -m 644 "${APP_DIR}/deploy/${AGENT_NAME}.service" "/etc/systemd/system/${AGENT_NAME}.service"
-install -m 644 "${APP_DIR}/deploy/${AGENT_NAME}.timer"   "/etc/systemd/system/${AGENT_NAME}.timer"
+echo "==> Making the alert dispatcher executable"
+chmod 755 "${APP_DIR}/deploy/alert.sh"
+
+echo "==> Installing systemd units (run + watchdog + alert)"
+install -m 644 "${APP_DIR}/deploy/${AGENT_NAME}.service"           "/etc/systemd/system/${AGENT_NAME}.service"
+install -m 644 "${APP_DIR}/deploy/${AGENT_NAME}.timer"             "/etc/systemd/system/${AGENT_NAME}.timer"
+install -m 644 "${APP_DIR}/deploy/${AGENT_NAME}-watchdog.service"  "/etc/systemd/system/${AGENT_NAME}-watchdog.service"
+install -m 644 "${APP_DIR}/deploy/${AGENT_NAME}-watchdog.timer"    "/etc/systemd/system/${AGENT_NAME}-watchdog.timer"
+install -m 644 "${APP_DIR}/deploy/${AGENT_NAME}-alert@.service"    "/etc/systemd/system/${AGENT_NAME}-alert@.service"
 systemctl daemon-reload
 systemctl enable --now "${AGENT_NAME}.timer"
+systemctl enable --now "${AGENT_NAME}-watchdog.timer"
 
 echo
 echo "==> Done. Status:"
@@ -73,6 +80,10 @@ systemctl status "${AGENT_NAME}.timer" --no-pager || true
 echo
 echo "Next:"
 echo "  1. Edit secrets:        sudo -u ${AGENT_USER} nano ${APP_DIR}/.env"
+echo "     (set ALERT_WEBHOOK_URL for pushed failure alerts — e.g. an ntfy.sh topic)"
 echo "  2. Test a run now:      sudo systemctl start ${AGENT_NAME}.service"
 echo "  3. Watch the logs:      journalctl -u ${AGENT_NAME}.service -f"
-echo "  4. See the schedule:    systemctl list-timers ${AGENT_NAME}.timer"
+echo "  4. See the schedule:    systemctl list-timers '${AGENT_NAME}*'"
+echo "  5. Test the watchdog:   sudo systemctl start ${AGENT_NAME}-watchdog.service"
+echo "                          journalctl -u ${AGENT_NAME}-watchdog.service -n 20 --no-pager"
+echo "  6. Test the alert path: sudo systemctl start ${AGENT_NAME}-alert@manual-test.service"

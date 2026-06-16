@@ -55,6 +55,10 @@ def is_draft_mode() -> bool:
 RUN_LOG_PATH              = Path(os.environ.get("RUN_LOG_PATH", "run-log.jsonl"))
 RUN_LOG_KEEP              = 30
 
+# Dead-man's-switch: alert if no successful run in this many hours. Default 26h
+# = daily cadence (24h) + 2h grace for jitter/retries/box-was-briefly-down.
+DEADMAN_MAX_AGE_HOURS     = float(os.environ.get("DEADMAN_MAX_AGE_HOURS", "26"))
+
 EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 
 # Multi-query search: all of these run, get merged, deduped by PMID, and ranked.
@@ -1015,6 +1019,93 @@ def log_run(record: dict) -> None:
         print(f"    supabase run-log failed (non-fatal): {e}")
 
 
+def run_is_stale(
+    latest_success_at: "datetime | None",
+    now: datetime,
+    max_age_hours: float = DEADMAN_MAX_AGE_HOURS,
+) -> bool:
+    """
+    Dead-man's-switch core: True means "trip the alarm".
+
+    Returns True when there is NO recorded successful run, or the most recent
+    one is older than max_age_hours. A oneshot OnFailure= hook only catches runs
+    that started and failed; this catches the silent case where a run never
+    happened at all (timer disabled, box asleep past the persist window, etc.).
+
+    PostgREST can hand back tz-naive timestamps — treat those as UTC.
+    """
+    if latest_success_at is None:
+        return True
+    if latest_success_at.tzinfo is None:
+        latest_success_at = latest_success_at.replace(tzinfo=timezone.utc)
+    return (now - latest_success_at) > timedelta(hours=max_age_hours)
+
+
+def fetch_latest_success_at() -> "datetime | None":
+    """
+    Read the timestamp of the most recent HEALTHY agent_runs row from Supabase.
+
+    "Healthy" = the agent actually ran to a clean finish: status 'success' OR
+    'skipped_empty' (a no-new-papers day is a normal, correct run). 'error' rows
+    are excluded — those are caught by the run unit's own OnFailure= hook; this
+    switch is for the silent case where no run happened at all.
+
+    Returns None if there are none (or Supabase is unreachable — a connectivity
+    failure SHOULD trip the switch, not silently pass).
+    """
+    if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
+        raise RuntimeError("Supabase credentials not set; cannot run health check")
+    headers = {
+        "apikey":        SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+    }
+    r = httpx.get(
+        f"{SUPABASE_URL}/rest/v1/agent_runs",
+        headers=headers,
+        params={
+            "select":  "started_at,finished_at,status",
+            "agent":   "eq.peptide-blog-agent",
+            "status":  "in.(success,skipped_empty)",
+            "order":   "started_at.desc",
+            "limit":   "1",
+        },
+        timeout=15,
+    )
+    r.raise_for_status()
+    rows = r.json()
+    if not rows:
+        return None
+    ts = rows[0].get("finished_at") or rows[0].get("started_at")
+    if not ts:
+        return None
+    # PostgREST returns ISO 8601; normalise a trailing 'Z' for fromisoformat.
+    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
+def healthcheck() -> int:
+    """
+    Dead-man's-switch entrypoint (`main.py --healthcheck`). Exits non-zero when
+    the last successful run is stale (or unknown) so the watchdog systemd unit
+    is marked failed and its OnFailure= alert fires. Exit 0 = healthy.
+    """
+    now = datetime.now(timezone.utc)
+    try:
+        latest = fetch_latest_success_at()
+    except Exception as e:
+        print(f"  HEALTHCHECK: could not read agent_runs ({type(e).__name__}: {e}) — treating as STALE")
+        return 1
+    if run_is_stale(latest, now):
+        if latest is None:
+            print(f"  HEALTHCHECK: STALE — no successful run on record (threshold {DEADMAN_MAX_AGE_HOURS}h)")
+        else:
+            age_h = (now - latest).total_seconds() / 3600
+            print(f"  HEALTHCHECK: STALE — last success {age_h:.1f}h ago (threshold {DEADMAN_MAX_AGE_HOURS}h)")
+        return 1
+    age_h = (now - latest).total_seconds() / 3600
+    print(f"  HEALTHCHECK: ok — last success {age_h:.1f}h ago (threshold {DEADMAN_MAX_AGE_HOURS}h)")
+    return 0
+
+
 def embed_post(post_id: str) -> None:
     """
     Trigger the RAG `embed-posts` edge function for one freshly-published post so
@@ -1212,6 +1303,11 @@ def parse_args() -> argparse.Namespace:
         "--dry-search", action="store_true",
         help="Only run PubMed search + dedupe, print PMIDs, skip Claude. Costs $0.",
     )
+    ap.add_argument(
+        "--healthcheck", action="store_true",
+        help="Dead-man's-switch: exit non-zero if no successful run in "
+             "DEADMAN_MAX_AGE_HOURS (default 26h). Run from the watchdog timer.",
+    )
     return ap.parse_args()
 
 
@@ -1219,6 +1315,9 @@ if __name__ == "__main__":
     args = parse_args()
     if args.draft:
         os.environ["DRAFT_MODE"] = "1"
+
+    if args.healthcheck:
+        sys.exit(healthcheck())
 
     if args.dry_search:
         covered = fetch_covered_pmids()

@@ -12,6 +12,8 @@ the utilities that are easy to get wrong silently.
 import os
 import re
 import sys
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 # Ensure repo root is importable when pytest runs from tests/
@@ -658,3 +660,43 @@ class TestIsDraftMode:
     def test_env_zero(self, monkeypatch):
         monkeypatch.setenv("DRAFT_MODE", "0")
         assert m.is_draft_mode() is False
+
+
+# ============================================================
+# run_is_stale  (dead-man's-switch core)
+# ============================================================
+class TestRunIsStale:
+    NOW = datetime(2026, 6, 16, 12, 0, 0, tzinfo=timezone.utc)
+
+    def test_no_success_ever_is_stale(self):
+        # Never recorded a successful run -> the switch must trip.
+        assert m.run_is_stale(None, self.NOW) is True
+
+    def test_recent_success_not_stale(self):
+        two_hours_ago = self.NOW - timedelta(hours=2)
+        assert m.run_is_stale(two_hours_ago, self.NOW) is False
+
+    def test_old_success_is_stale(self):
+        long_ago = self.NOW - timedelta(hours=27)
+        assert m.run_is_stale(long_ago, self.NOW) is True
+
+    def test_just_inside_window_not_stale(self):
+        # 25h59m old, threshold 26h -> still fresh.
+        edge = self.NOW - timedelta(hours=25, minutes=59)
+        assert m.run_is_stale(edge, self.NOW) is False
+
+    def test_just_outside_window_is_stale(self):
+        # 26h01m old, threshold 26h -> tripped.
+        edge = self.NOW - timedelta(hours=26, minutes=1)
+        assert m.run_is_stale(edge, self.NOW) is True
+
+    def test_custom_threshold(self):
+        five_hours_ago = self.NOW - timedelta(hours=5)
+        assert m.run_is_stale(five_hours_ago, self.NOW, max_age_hours=4) is True
+        assert m.run_is_stale(five_hours_ago, self.NOW, max_age_hours=6) is False
+
+    def test_naive_timestamp_treated_as_utc(self):
+        # Supabase/PostgREST timestamps can come back tz-naive; must not crash
+        # and must be interpreted as UTC.
+        naive_recent = (self.NOW - timedelta(hours=1)).replace(tzinfo=None)
+        assert m.run_is_stale(naive_recent, self.NOW) is False

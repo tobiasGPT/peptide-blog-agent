@@ -3,6 +3,9 @@ Description=Peptide blog agent — daily PubMed → Claude → fact-check → Su
 # Wait for real network connectivity before firing (the run makes outbound HTTPS calls)
 After=network-online.target
 Wants=network-online.target
+# If the run crashes (non-zero exit), fire a one-shot alert with the failed
+# unit name. %n expands to "peptide-blog-agent.service".
+OnFailure=peptide-blog-agent-alert@%n.service
 
 [Service]
 Type=oneshot
