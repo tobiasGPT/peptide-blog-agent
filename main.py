@@ -503,6 +503,30 @@ def validate_draft(draft: str) -> None:
 # =============================================================
 FACT_CHECK_MODEL = "claude-haiku-4-5"
 
+# Structured-output schema for the fact-check pass. Constraining the response to
+# this JSON schema makes the verifier's output guaranteed-parseable — the old
+# free-text path could return prose, fences, or a malformed object and crash the
+# run on json.loads. (Haiku 4.5 supports output_config.format.)
+_FACT_CHECK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "violations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "pmid": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["pmid", "reason"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["violations"],
+    "additionalProperties": False,
+}
+
 _PMID_CITATION_RE = re.compile(r"PMID:\s*(\d+)")
 _H3_BLOCK_RE = re.compile(r"^###\s.*?(?=^###\s|^##\s|\Z)", re.MULTILINE | re.DOTALL)
 _REF_LINE_RE = re.compile(r"^\d+\.\s")
@@ -531,7 +555,16 @@ def remove_sections_for_pmids(markdown: str, bad_pmids: set[str]) -> str:
 
     cleaned = _H3_BLOCK_RE.sub(lambda m: m.group(0) if _keep(m.group(0)) else "", markdown)
 
-    # Rebuild the References list: drop flagged entries, renumber the rest.
+    # PMIDs still cited by a surviving ### subsection. References are rebuilt
+    # from THIS set — not "not in bad_pmids" — so a reference can't outlive the
+    # section it belonged to. Example: a section co-citing a good paper and a
+    # flagged one is removed whole; keying refs on `not bad` would leave the
+    # good paper's reference as an orphan pointing at a section that's gone, and
+    # the body/references would desync. Keying on the surviving set drops it.
+    surviving: set[str] = set()
+    for block in _H3_BLOCK_RE.findall(cleaned):
+        surviving.update(extract_cited_pmids(block))
+
     lines = cleaned.splitlines()
     out: list[str] = []
     ref_n = 0
@@ -541,7 +574,9 @@ def remove_sections_for_pmids(markdown: str, bad_pmids: set[str]) -> str:
             in_refs = "references" in line.lower()
             ref_n = 0
         if in_refs and _REF_LINE_RE.match(line):
-            if any(p in bad_pmids for p in extract_cited_pmids(line)):
+            cited = extract_cited_pmids(line)
+            # Keep a reference only if every PMID it cites is still in the body.
+            if not cited or not all(p in surviving for p in cited):
                 continue
             ref_n += 1
             line = _REF_LINE_RE.sub(f"{ref_n}. ", line, count=1)
@@ -626,6 +661,7 @@ Use an empty violations list if every section checks out."""
         model=FACT_CHECK_MODEL,
         max_tokens=2000,
         messages=[{"role": "user", "content": prompt}],
+        output_config={"format": {"type": "json_schema", "schema": _FACT_CHECK_SCHEMA}},
     )
     text = next((b.text for b in resp.content if b.type == "text"), "")
     return parse_fact_check_response(text)

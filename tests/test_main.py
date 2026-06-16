@@ -526,6 +526,43 @@ Good claims [PMID:3](u).
         h3 = len(re.findall(r"^###\s", out, flags=re.MULTILINE))
         assert h3 == 1
 
+    def _draft_multi(self):
+        # A section co-citing a good (1) and a bad (2) PMID, plus a clean solo
+        # section (3). Flagging 2 must remove the whole combined section AND
+        # PMID 1's reference — references are rebuilt from surviving sections,
+        # so a good paper's reference can't outlive the section it lived in.
+        return """---
+title: x
+sources: [1, 2, 3]
+---
+
+# Title
+
+## The Highlights
+
+### Combined section
+Compares [PMID:1](u) and [PMID:2](u).
+
+### Solo paper
+Just [PMID:3](u).
+
+## References
+
+1. A. *One*. J (2026). [PMID:1](u)
+2. B. *Two*. J (2026). [PMID:2](u)
+3. C. *Three*. J (2026). [PMID:3](u)
+"""
+
+    def test_multi_pmid_section_drops_orphan_reference(self):
+        out = m.remove_sections_for_pmids(self._draft_multi(), {"2"})
+        assert "Combined section" not in out      # whole section gone
+        assert "*Two*" not in out                  # flagged paper's ref gone
+        assert "*One*" not in out                  # co-cited good paper's ref also gone (no orphan)
+        assert "1. C. *Three*" in out              # only the surviving section's ref, renumbered to 1
+        # body and references agree: one ### section, one reference line
+        assert len(re.findall(r"^###\s", out, flags=re.MULTILINE)) == 1
+        assert len(re.findall(r"^\d+\.\s", out, flags=re.MULTILINE)) == 1
+
 
 # ============================================================
 # parse_fact_check_response
