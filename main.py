@@ -606,6 +606,36 @@ def derive_sources_from_body(markdown: str) -> str:
     return rewrite_sources(markdown, cited) if cited else markdown
 
 
+# Hosts allowed to appear as links in a published post. Everything is a citation
+# to a paper, so only PubMed and DOI resolvers are legitimate.
+_ALLOWED_LINK_HOSTS = {
+    "pubmed.ncbi.nlm.nih.gov",
+    "www.ncbi.nlm.nih.gov",
+    "ncbi.nlm.nih.gov",
+    "doi.org",
+    "dx.doi.org",
+}
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(\s*(https?://[^)\s]+)\s*\)")
+
+
+def strip_untrusted_links(markdown: str) -> str:
+    """Defang markdown links to any non-citation host.
+
+    PubMed abstracts are attacker-influenceable (anyone can get a paper, preprint,
+    or erratum indexed) and flow verbatim into the auto-published post and the
+    auto-syndicated Reddit body. An injected ``[click here](http://evil)`` is
+    "supported by" its own source, so the claim-level fact-check won't catch it.
+    Keep only PubMed/DOI citation links; collapse every other link to its visible
+    text, dropping the URL.
+    """
+    def _sub(mo: "re.Match[str]") -> str:
+        text, url = mo.group(1), mo.group(2)
+        host = (urlparse(url).hostname or "").lower()
+        return mo.group(0) if host in _ALLOWED_LINK_HOSTS else text
+
+    return _MD_LINK_RE.sub(_sub, markdown)
+
+
 def parse_fact_check_response(text: str) -> list[dict]:
     """
     Parse the verifier's JSON ({"violations": [{"pmid", "reason"}, ...]}).
@@ -1071,6 +1101,11 @@ def main() -> None:
         print(f"  Claude     : drafted {len(post):,} chars (in={usage.get('input_tokens')}, out={usage.get('output_tokens')})")
         run_record["input_tokens"]  = usage.get("input_tokens")
         run_record["output_tokens"] = usage.get("output_tokens")
+
+        # Defang any non-citation link the model may have copied out of an
+        # (attacker-influenceable) PubMed abstract, before it can be published
+        # or syndicated. Runs before fact-check so every downstream copy is clean.
+        post = strip_untrusted_links(post)
 
         # Verification pass: check each section's claims against its abstract,
         # strip anything the verifier flags. A verifier outage is non-fatal

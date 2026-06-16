@@ -593,6 +593,30 @@ class TestParseFactCheck:
 
 
 # ============================================================
+# strip_untrusted_links (prompt-injection defense)
+# ============================================================
+class TestStripUntrustedLinks:
+    def test_keeps_pubmed_and_doi(self):
+        md = "See [PMID:1](https://pubmed.ncbi.nlm.nih.gov/1) and [paper](https://doi.org/10.1/x)."
+        assert m.strip_untrusted_links(md) == md
+
+    def test_strips_foreign_link_keeps_text(self):
+        md = "Click [here](http://evil.example/x) now."
+        assert m.strip_untrusted_links(md) == "Click here now."
+
+    def test_strips_mixed_keeps_citation(self):
+        md = "[ok](https://doi.org/10.1) [bad](https://evil.co/p)"
+        assert m.strip_untrusted_links(md) == "[ok](https://doi.org/10.1) bad"
+
+    def test_lookalike_host_stripped(self):
+        md = "[x](https://pubmed.ncbi.nlm.nih.gov.evil.co/1)"
+        assert m.strip_untrusted_links(md) == "x"
+
+    def test_no_links_unchanged(self):
+        assert m.strip_untrusted_links("plain text, no links") == "plain text, no links"
+
+
+# ============================================================
 # syndicate.extract_reddit_submit_url
 # ============================================================
 class TestRedditSubmitUrl:
