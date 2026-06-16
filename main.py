@@ -24,6 +24,7 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 from xml.etree import ElementTree as ET
 
 import httpx
@@ -337,6 +338,18 @@ def dedupe_by_title(papers: list[dict]) -> list[dict]:
 # =============================================================
 # 4. WRITE — Claude drafts the blog post
 # =============================================================
+def _today_utc() -> str:
+    """Current date as YYYY-MM-DD in UTC.
+
+    Used for the frontmatter `date`, the `posts/` filename, and the publish
+    slug so they all agree with the UTC PubMed search window and the UTC run
+    timestamp. A non-UTC host using naive datetime.now() could stamp a
+    different calendar day near midnight, which would change the slug and
+    defeat same-day upsert idempotency (a re-run would insert a 2nd row).
+    """
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
 def write_post(papers: list[dict]) -> tuple[str, dict]:
     """
     Draft a post from the given papers. Returns (markdown, usage_dict) where
@@ -355,7 +368,7 @@ def write_post(papers: list[dict]) -> tuple[str, dict]:
         for p in papers
     )
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = _today_utc()
     pmids_csv = ", ".join(p["pmid"] for p in papers)
 
     prompt = f"""You are a science writer specializing in peptide research. Write a daily blog post covering the latest peptide science papers.
@@ -623,7 +636,7 @@ Use an empty violations list if every section checks out."""
 # =============================================================
 def save_post(content: str) -> Path:
     POSTS_DIR.mkdir(parents=True, exist_ok=True)
-    date = datetime.now().strftime("%Y-%m-%d")
+    date = _today_utc()
     path = POSTS_DIR / f"{date}-peptide-roundup.md"
     path.write_text(content, encoding="utf-8")
     return path
@@ -684,8 +697,8 @@ def publish_to_supabase(full_markdown: str) -> str | None:
         return None
 
     meta, body = parse_frontmatter(full_markdown)
-    title = meta.get("title") or f"Peptide Roundup — {datetime.now():%Y-%m-%d}"
-    date_str = meta.get("date") or datetime.now().strftime("%Y-%m-%d")
+    title = meta.get("title") or f"Peptide Roundup — {_today_utc()}"
+    date_str = meta.get("date") or _today_utc()
     slug = f"{date_str}-{_slugify(title)}"
     excerpt = _derive_excerpt(meta, body)
 
@@ -696,7 +709,11 @@ def publish_to_supabase(full_markdown: str) -> str | None:
         "excerpt":      excerpt,
         "tags":         meta.get("tags") or ["peptides", "research"],
         "sources":      meta.get("sources") or [],
-        "published_at": f"{date_str}T00:00:00Z",
+        # Real publish instant (UTC), not midnight-of-date. Per-date midnight
+        # ties made "newest unsyndicated post" (order=published_at.desc) and the
+        # RSS ordering non-deterministic, so a re-run/backfill could syndicate
+        # the wrong post to Reddit. A precise timestamp gives a stable order.
+        "published_at": datetime.now(timezone.utc).isoformat(),
     }
 
     headers = {
