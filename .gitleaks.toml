@@ -1,0 +1,14 @@
+# gitleaks config — extend the default rules, allowlist files that intentionally
+# contain key-SHAPED literals (placeholders / test fixtures / pattern regexes),
+# none of which are real secrets.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Intentional placeholders and pattern literals — not real secrets"
+paths = [
+  '''\.env\.example$''',          # template values: sk-ant-xxx…, eyJ…KEY_HERE
+  '''tests/test_main\.py$''',     # fake keys exercise the secret-scan tests
+  '''main\.py$''',                # _SECRET_PATTERNS are regexes that look like keys
+  '''migrations/.*\.sql$''',      # comments describe the JWT/key patterns
+]
