@@ -23,6 +23,10 @@ const EMBED_DIM = 1024;
 const ANSWER_MODEL = "claude-sonnet-4-6";
 const TOP_K = 8;
 const MIN_SIMILARITY = 0.4;
+// Cap each upstream call so a hung provider can't pin a worker for the platform's
+// full hard limit (and rack up wall-time). AbortSignal.timeout is native in Deno.
+const VOYAGE_TIMEOUT_MS = 20_000;
+const ANTHROPIC_TIMEOUT_MS = 45_000;
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -39,6 +43,7 @@ async function voyageEmbed(text: string): Promise<number[]> {
     method: "POST",
     headers: { "Authorization": `Bearer ${VOYAGE_API_KEY}`, "content-type": "application/json" },
     body: JSON.stringify({ input: [text], model: EMBED_MODEL, input_type: "query", output_dimension: EMBED_DIM }),
+    signal: AbortSignal.timeout(VOYAGE_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`Voyage ${res.status}: ${await res.text()}`);
   const data = await res.json();
@@ -127,6 +132,7 @@ Deno.serve(async (req) => {
         system: SYSTEM,
         messages: [{ role: "user", content: `SOURCES:\n${context}\n\nQUESTION: ${question}` }],
       }),
+      signal: AbortSignal.timeout(ANTHROPIC_TIMEOUT_MS),
     });
     if (!aRes.ok) throw new Error(`Anthropic ${aRes.status}: ${await aRes.text()}`);
     const aJson = await aRes.json();
@@ -151,6 +157,13 @@ Deno.serve(async (req) => {
 
     return json({ answer, sources });
   } catch (e) {
-    return json({ error: String((e as Error)?.message ?? e) }, 500);
+    // Log the real detail server-side (visible in `supabase functions logs ask`)
+    // but NEVER return it: the thrown messages embed upstream response bodies
+    // (Voyage/Anthropic/Postgres) that can leak internals to any public caller.
+    const isTimeout = (e as Error)?.name === "TimeoutError";
+    console.error("ask failed:", String((e as Error)?.stack ?? (e as Error)?.message ?? e));
+    return isTimeout
+      ? json({ error: "The request timed out. Please try again." }, 504)
+      : json({ error: "Something went wrong answering that. Please try again." }, 500);
   }
 });
