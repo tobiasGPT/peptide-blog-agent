@@ -1,0 +1,16 @@
+# Version-controlled Supabase config so security posture isn't deploy-time state.
+# Review finding #7: embed-posts' auth previously leaned on verify_jwt being set
+# out-of-band; pinning it here keeps the gateway JWT check under source control.
+project_id = "lgjtjsdelqafseakofxo"
+
+# ask: public RAG endpoint. The site invokes it via supabase-js, which sends the
+# anon JWT automatically — verify_jwt rejects requests with no/invalid JWT while
+# still allowing legitimate anon callers. Spend/abuse caps live in the RPC layer
+# (see migrations/2026-06-16_lock_ask_rpc_grants.sql).
+[functions.ask]
+verify_jwt = true
+
+# embed-posts: admin/ingest only. Gateway requires a valid JWT, and the function
+# additionally requires an exact service-role key match (see index.ts).
+[functions.embed-posts]
+verify_jwt = true

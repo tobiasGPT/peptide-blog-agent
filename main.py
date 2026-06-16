@@ -803,9 +803,9 @@ def publish_to_supabase(full_markdown: str) -> str | None:
 # =============================================================
 # 6b. RSS FEED — generate and upload to Supabase Storage (Task 49)
 # =============================================================
-# Default site URL for RSS links. Override with BLOG_SITE_URL env var
-# once stack-tracker is hosted somewhere public.
-BLOG_SITE_URL = os.environ.get("BLOG_SITE_URL", "https://stack-tracker.local")
+# Default site URL for RSS links. Must match syndicate.py's default so RSS and
+# Reddit links point at the same host; always set BLOG_SITE_URL on the host.
+BLOG_SITE_URL = os.environ.get("BLOG_SITE_URL", "https://stackalicious.com")
 RSS_FEED_SLUG = "peptide-blog.xml"
 RSS_BUCKET    = "feeds"
 
