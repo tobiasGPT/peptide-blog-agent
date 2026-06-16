@@ -478,6 +478,24 @@ def check_for_secrets(text: str) -> None:
             raise SecretLeakError(f"draft contains suspected secret matching {pat.pattern!r} ({preview})")
 
 
+def redact_secrets(text: str) -> str:
+    """
+    Mask any secret-like substring so a draft can be safely dumped to logs.
+
+    The rejected/unpublished-draft dumps print the raw post to stdout (Railway /
+    journal) for recovery — but a draft is rejected for being *thin*, which fires
+    BEFORE check_for_secrets runs, so an unscanned draft could otherwise carry a
+    leaked key straight into the logs. Redact first, then it's safe to print.
+    Keeps a 4-char head as a debugging hint; the full secret never survives.
+    """
+    def _mask(m: "re.Match[str]") -> str:
+        return f"«REDACTED:{m.group(0)[:4]}…»"
+
+    for pat in _SECRET_PATTERNS:
+        text = pat.sub(_mask, text)
+    return text
+
+
 def validate_draft(draft: str) -> None:
     """
     Reject obviously broken drafts so they never reach Supabase:
@@ -1225,9 +1243,10 @@ def main() -> None:
             validate_draft(post)
         except DraftTooThinError as e:
             print(f"  REJECTED   : {e}")
-            # Dump the draft to stdout so it's recoverable from Railway logs
+            # Dump the draft to stdout so it's recoverable from Railway logs.
+            # Redact first: rejection (too-thin) fires before the secret scan.
             print("  ---- rejected draft start ----")
-            print(post)
+            print(redact_secrets(post))
             print("  ---- rejected draft end ----")
             raise
 
@@ -1244,7 +1263,7 @@ def main() -> None:
                 # so Railway's logs hold a recoverable copy of the post.
                 print(f"  Supabase   : PUBLISH FAILED — {publish_err}")
                 print("  ---- unpublished draft start ----")
-                print(post)
+                print(redact_secrets(post))
                 print("  ---- unpublished draft end ----")
                 raise
 

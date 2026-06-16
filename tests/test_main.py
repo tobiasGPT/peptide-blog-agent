@@ -332,6 +332,30 @@ class TestCheckForSecrets:
         with pytest.raises(m.SecretLeakError):
             m.check_for_secrets("token: shpat_abc123def456ghi789jkl012mno345pqr")
 
+    def test_redact_clean_text_unchanged(self):
+        txt = "A normal blog paragraph about GLP-1 agonists. See [1]."
+        assert m.redact_secrets(txt) == txt
+
+    def test_redact_anthropic_key_removed(self):
+        key = "sk-ant-abc123def456ghi789jkl012"
+        out = m.redact_secrets(f"oops the key is {key} in the body")
+        assert key not in out
+        assert "REDACTED" in out
+        assert "oops the key is" in out  # surrounding text preserved
+
+    def test_redact_jwt_removed(self):
+        jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9abcdef"
+        out = m.redact_secrets(f"token={jwt}")
+        assert jwt not in out
+        assert "REDACTED" in out
+
+    def test_redact_multiple_secrets(self):
+        txt = "sk-ant-abc123def456ghi789jkl012 and ghp_" + "a" * 32
+        out = m.redact_secrets(txt)
+        assert "sk-ant-abc123" not in out
+        assert "ghp_aaaa" not in out
+        assert out.count("REDACTED") >= 2
+
     def test_github_pat_caught(self):
         with pytest.raises(m.SecretLeakError):
             m.check_for_secrets("ghp_1234567890abcdefghijklmnopqrstuvwxyz")
