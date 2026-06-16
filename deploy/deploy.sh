@@ -26,8 +26,9 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-echo "==> Ensuring box timezone is UTC (matches the agent's 06:00 UTC schedule)"
-timedatectl set-timezone UTC || echo "    (could not set timezone — set it manually if not UTC)"
+# NOTE: do NOT touch the host timezone here. This box also runs redlineai.ae;
+# changing the system clock would shift every other service's schedule and logs.
+# The timer pins UTC itself (OnCalendar=... UTC), so the host TZ is irrelevant.
 
 echo "==> Ensuring unprivileged service user '${AGENT_USER}' exists"
 if ! id -u "${AGENT_USER}" >/dev/null 2>&1; then
