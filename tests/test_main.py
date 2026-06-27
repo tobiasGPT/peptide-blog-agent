@@ -724,3 +724,81 @@ class TestRunIsStale:
         # and must be interpreted as UTC.
         naive_recent = (self.NOW - timedelta(hours=1)).replace(tzinfo=None)
         assert m.run_is_stale(naive_recent, self.NOW) is False
+
+
+# ---------------------------------------------------------------------------
+# write_post draft-retry  (regression: DraftTooThinError crash on thin drafts)
+# ---------------------------------------------------------------------------
+class _FakeUsage:
+    def __init__(self, i, o):
+        self.input_tokens = i
+        self.output_tokens = o
+
+
+class _FakeBlock:
+    def __init__(self, text):
+        self.type = "text"
+        self.text = text
+
+
+class _FakeResp:
+    def __init__(self, text, i=100, o=50):
+        self.content = [_FakeBlock(text)]
+        self.usage = _FakeUsage(i, o)
+
+
+class _FakeMessages:
+    def __init__(self, scripted):
+        self._scripted = list(scripted)
+        self.calls = 0
+
+    def create(self, **kw):
+        self.calls += 1
+        return self._scripted.pop(0)
+
+
+class _FakeAnthropic:
+    _script = []
+    last = None
+
+    def __init__(self, *a, **k):
+        self.messages = _FakeMessages(_FakeAnthropic._script)
+        _FakeAnthropic.last = self
+
+
+def _complete_draft():
+    body = "\n\n".join(f"### Section {i}\n" + ("word " * 110) for i in range(1, 6))
+    return (
+        '---\ntitle: "X"\ndate: 2026-06-27\ntags: [peptides]\n'
+        'sources: [1]\nexcerpt: "x"\n---\n\n# X\n\n## The Highlights\n' + body + "\n"
+    )
+
+
+_PAPERS = [{
+    "pmid": "1", "title": "T", "journal": "J", "year": "2026",
+    "authors": ["A"], "doi": None, "url": "https://example.org",
+    "abstract": "abstract text",
+}]
+
+
+class TestWritePostRetry:
+    def test_retries_thin_then_succeeds(self, monkeypatch):
+        _FakeAnthropic._script = [_FakeResp("", 10, 1), _FakeResp(_complete_draft(), 100, 900)]
+        monkeypatch.setattr(m, "Anthropic", _FakeAnthropic)
+        monkeypatch.setattr(m, "DRAFT_RETRY_SLEEP", 0)
+        monkeypatch.setattr(m, "DRAFT_MAX_ATTEMPTS", 3)
+        text, usage = m.write_post(_PAPERS)
+        assert text.startswith("---")
+        assert _FakeAnthropic.last.messages.calls == 2
+        assert usage["output_tokens"] == 901  # summed across attempts
+        m.validate_draft(text)  # the retried draft must pass the validator
+
+    def test_all_thin_returns_last_for_validator(self, monkeypatch):
+        _FakeAnthropic._script = [_FakeResp("", 10, 1)] * 3
+        monkeypatch.setattr(m, "Anthropic", _FakeAnthropic)
+        monkeypatch.setattr(m, "DRAFT_RETRY_SLEEP", 0)
+        monkeypatch.setattr(m, "DRAFT_MAX_ATTEMPTS", 3)
+        text, _ = m.write_post(_PAPERS)
+        assert _FakeAnthropic.last.messages.calls == 3  # exhausted all attempts
+        with pytest.raises(m.DraftTooThinError):
+            m.validate_draft(text)

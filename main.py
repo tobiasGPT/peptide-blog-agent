@@ -40,6 +40,11 @@ ANTHROPIC_API_KEY         = os.environ["ANTHROPIC_API_KEY"]
 NCBI_API_KEY              = os.environ.get("NCBI_API_KEY")               # optional, bumps rate limit 3→10 req/s
 MAX_PAPERS                = int(os.environ.get("MAX_PAPERS", "12"))
 LOOKBACK_DAYS             = int(os.environ.get("LOOKBACK_DAYS", "1"))
+# Draft generation: if the model returns a thin/empty draft (an occasional
+# near-empty response with no frontmatter), regenerate instead of crashing
+# the whole run. validate_draft() remains the final backstop.
+DRAFT_MAX_ATTEMPTS        = int(os.environ.get("DRAFT_MAX_ATTEMPTS", "3"))
+DRAFT_RETRY_SLEEP         = float(os.environ.get("DRAFT_RETRY_SLEEP", "2"))
 POSTS_DIR                 = Path(os.environ.get("POSTS_DIR", "posts"))
 CONTACT_EMAIL             = os.environ.get("CONTACT_EMAIL", "tobias@viviandco.com")
 
@@ -433,17 +438,49 @@ HARD RULES:
 - The `excerpt:` field in frontmatter is MANDATORY and must be under 240 characters.
 - Output ONLY the markdown, starting with the `---` frontmatter. No preamble."""
 
-    resp = client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=8192,
-        messages=[{"role": "user", "content": prompt}],
-    )
+    def _draft_once() -> tuple[str, dict]:
+        resp = client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=8192,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        usage = {
+            "input_tokens":  getattr(resp.usage, "input_tokens", None) if resp.usage else None,
+            "output_tokens": getattr(resp.usage, "output_tokens", None) if resp.usage else None,
+        }
+        text = next((b.text for b in resp.content if b.type == "text"), "")
+        return text.strip(), usage
+
+    def _looks_complete(md: str) -> bool:
+        # A real draft opens with a YAML frontmatter block and has substance.
+        # The failure mode we retry past is an occasional near-empty response
+        # (a handful of output tokens, no frontmatter) that would otherwise
+        # raise DraftTooThinError and crash the whole run.
+        return md.startswith("---") and md.count("---") >= 2 and len(md) >= 1500
+
+    last_text, last_usage = "", {"input_tokens": None, "output_tokens": None}
+    total_in = total_out = 0
+    for attempt in range(1, DRAFT_MAX_ATTEMPTS + 1):
+        last_text, last_usage = _draft_once()
+        total_in  += last_usage.get("input_tokens") or 0
+        total_out += last_usage.get("output_tokens") or 0
+        if _looks_complete(last_text):
+            break
+        print(
+            f"    draft attempt {attempt}/{DRAFT_MAX_ATTEMPTS} came back thin "
+            f"({len(last_text)} chars, out={last_usage.get('output_tokens')})"
+            + (" — retrying" if attempt < DRAFT_MAX_ATTEMPTS
+               else " — out of attempts, handing to validator")
+        )
+        if attempt < DRAFT_MAX_ATTEMPTS:
+            time.sleep(DRAFT_RETRY_SLEEP)
+
+    # Report cumulative token spend across attempts so the run record is honest.
     usage = {
-        "input_tokens":  getattr(resp.usage, "input_tokens", None) if resp.usage else None,
-        "output_tokens": getattr(resp.usage, "output_tokens", None) if resp.usage else None,
+        "input_tokens":  total_in  or last_usage.get("input_tokens"),
+        "output_tokens": total_out or last_usage.get("output_tokens"),
     }
-    text = next((b.text for b in resp.content if b.type == "text"), "")
-    return text.strip(), usage
+    return last_text, usage
 
 
 class DraftTooThinError(Exception):
