@@ -4,7 +4,7 @@ Peptide Science Blog Agent
 1. Runs multiple PubMed queries in parallel (peptide therapeutics, CPPs, vaccines, GLP-1, etc.)
 2. Merges + dedupes by PMID, filters out any paper already covered in past posts.
 3. Fetches full abstracts for the top N remaining.
-4. Claude drafts an accessible daily roundup blog post.
+4. Claude drafts an accessible peptide research roundup blog post.
 5. A second, cheaper model fact-checks every section against its source abstract;
    flagged sections are stripped before publish.
 6. Saves to ./posts/ and upserts into the Supabase `blog_posts` table.
@@ -12,7 +12,7 @@ Peptide Science Blog Agent
 8. Hands off to syndicate.py, which distributes published posts (Reddit) from the DB.
 
 Every HTTP call is wrapped in retry-with-exponential-backoff so a single 503 from
-PubMed/Anthropic/Supabase doesn't kill a daily run.
+PubMed/Anthropic/Supabase doesn't kill a run.
 """
 
 import argparse
@@ -60,9 +60,9 @@ def is_draft_mode() -> bool:
 RUN_LOG_PATH              = Path(os.environ.get("RUN_LOG_PATH", "run-log.jsonl"))
 RUN_LOG_KEEP              = 30
 
-# Dead-man's-switch: alert if no successful run in this many hours. Default 26h
-# = daily cadence (24h) + 2h grace for jitter/retries/box-was-briefly-down.
-DEADMAN_MAX_AGE_HOURS     = float(os.environ.get("DEADMAN_MAX_AGE_HOURS", "26"))
+# Dead-man's-switch: alert if no successful run in this many hours. Default 4h
+# = every-2h cadence + one missed slot / runtime grace.
+DEADMAN_MAX_AGE_HOURS     = float(os.environ.get("DEADMAN_MAX_AGE_HOURS", "4"))
 
 EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 
@@ -86,6 +86,16 @@ SEARCH_QUERIES = [
 
 # We overfetch from PubMed so the dedupe/filter stage has headroom.
 OVERFETCH_FACTOR = int(os.environ.get("OVERFETCH_FACTOR", "4"))
+
+# Anthropic's policy layer can return a no-content refusal for certain pathogen
+# vaccine abstracts even when the requested output is neutral research reporting.
+# Drop those before drafting so one refusal-prone paper does not blank the run.
+REFUSAL_PRONE_TERMS = (
+    "monkeypox",
+    "mpox",
+    "smallpox",
+    "orthopox",
+)
 
 
 # =============================================================
@@ -344,6 +354,17 @@ def dedupe_by_title(papers: list[dict]) -> list[dict]:
     return kept
 
 
+def is_refusal_prone_paper(paper: dict) -> bool:
+    text = f"{paper.get('title') or ''}\n{paper.get('abstract') or ''}".lower()
+    return any(term in text for term in REFUSAL_PRONE_TERMS)
+
+
+def filter_refusal_prone_papers(papers: list[dict]) -> tuple[list[dict], list[dict]]:
+    skipped = [p for p in papers if is_refusal_prone_paper(p)]
+    kept = [p for p in papers if not is_refusal_prone_paper(p)]
+    return kept, skipped
+
+
 # =============================================================
 # 4. WRITE — Claude drafts the blog post
 # =============================================================
@@ -380,9 +401,14 @@ def write_post(papers: list[dict]) -> tuple[str, dict]:
     today_str = _today_utc()
     pmids_csv = ", ".join(p["pmid"] for p in papers)
 
-    prompt = f"""You are a science writer specializing in peptide research. Write a daily blog post covering the latest peptide science papers.
+    prompt = f"""You are a science writer specializing in peptide research. Write a fresh blog post covering the latest peptide science papers.
 
-Below are {len(papers)} recent papers from PubMed. Write an engaging, accurate blog post for an educated-but-non-specialist audience (think: informed biohackers, longevity enthusiasts, health startup founders).
+This is research journalism only. Do not give medical advice, personal health guidance,
+protocols, prescribing suggestions, sourcing advice, dose advice, or recommendations
+for self-experimentation. Report what the papers studied and why the research direction
+matters scientifically.
+
+Below are {len(papers)} recent papers from PubMed. Write an engaging, accurate blog post for an educated-but-non-specialist science audience.
 
 === PAPERS ===
 {paper_dump}
@@ -393,29 +419,30 @@ Write the post in this EXACT structure with YAML frontmatter:
 ---
 title: "<MAXIMUM 60 CHARACTERS. Punchy, specific, concrete. One clear hook — not a list. NO colons. NO 'A Week in X' patterns. Examples of good titles: 'Stapling Insulin for Oral Delivery', 'The 2-Charge Cell-Penetrating Peptide', 'Nanodiscs Get a Structural Close-Up'. Examples of bad titles: 'Smarter Peptides, Better Delivery, and Surprising Discoveries', 'This Week in Peptide Science: Multiple Breakthroughs'>"
 date: {today_str}
-tags: [peptides, research, daily-roundup]
+tags: [peptides, research, roundup]
 sources: [{pmids_csv}]
 excerpt: "<one-sentence summary under 240 characters, punchy, third-person, for the blog list view>"
 ---
 
 # <same title>
 
-## Today in Peptide Science
-One-paragraph intro framing why today's research matters. Be specific about themes you see across the papers.
+## Current Signal
+One-paragraph intro framing why this research batch matters. Be specific about themes you see across the papers.
 
 ## The Highlights
-Pick ONLY papers that are genuinely about peptide science (peptide therapeutics, peptide
-biology, peptide chemistry, peptide-based diagnostics/vaccines/delivery). Silently skip
-any paper that is off-topic, tangential, or whose abstract is too thin to summarize
+Pick ONLY papers that are genuinely about peptide science or peptide-adjacent biology:
+peptide therapeutics, peptide hormones, GLP-1/insulin/calcitonin pathways, peptide
+chemistry, peptide vaccines, peptide-based diagnostics, and peptide delivery. Silently
+skip any paper that is off-topic, tangential, or whose abstract is too thin to summarize
 accurately — do not mention it anywhere in the post.
 
-For the 4–6 strongest peptide-focused papers, write a subsection:
+For the 3–6 strongest qualifying papers, write a subsection:
 
 ### <shortened paper title>
 2–3 paragraphs in plain language covering:
 - What they did (the experiment / approach)
 - What they found (specific results, with numbers when given)
-- Why it matters (practical implication)
+- Why it matters (scientific or translational research implication)
 - Cite inline as [PMID:12345](url)
 
 ## Where the Field Is Heading
@@ -432,10 +459,12 @@ HARD RULES:
 - Only state findings that appear in the provided abstracts. Never invent data.
 - Explain jargon in parentheses the first time you use it.
 - No hedging fluff ("could potentially maybe suggest"). Be confident or omit the claim.
+- No medical advice, dosing guidance, protocols, prescribing language, or personal recommendations.
 - If a paper is off-topic or has a thin abstract, skip it silently — do not reference it,
   do not mention it, do not allude to it. It simply does not exist in your output.
 - References section must EXACTLY match the papers you wrote ### subsections for. No extras.
 - The `excerpt:` field in frontmatter is MANDATORY and must be under 240 characters.
+- Never return an empty response. If only 3 papers qualify, write a 3-highlight roundup.
 - Output ONLY the markdown, starting with the `---` frontmatter. No preamble."""
 
     def _draft_once() -> tuple[str, dict]:
@@ -449,6 +478,9 @@ HARD RULES:
             "output_tokens": getattr(resp.usage, "output_tokens", None) if resp.usage else None,
         }
         text = next((b.text for b in resp.content if b.type == "text"), "")
+        if not text.strip():
+            block_types = ",".join(getattr(b, "type", "?") for b in resp.content)
+            print(f"    draft debug: stop={getattr(resp, 'stop_reason', None)} blocks={block_types or 'none'}")
         return text.strip(), usage
 
     def _looks_complete(md: str) -> bool:
@@ -761,8 +793,8 @@ Use an empty violations list if every section checks out."""
 # =============================================================
 def save_post(content: str) -> Path:
     POSTS_DIR.mkdir(parents=True, exist_ok=True)
-    date = _today_utc()
-    path = POSTS_DIR / f"{date}-peptide-roundup.md"
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M")
+    path = POSTS_DIR / f"{stamp}-peptide-roundup.md"
     path.write_text(content, encoding="utf-8")
     return path
 
@@ -824,7 +856,10 @@ def publish_to_supabase(full_markdown: str) -> str | None:
     meta, body = parse_frontmatter(full_markdown)
     title = meta.get("title") or f"Peptide Roundup — {_today_utc()}"
     date_str = meta.get("date") or _today_utc()
-    slug = f"{date_str}-{_slugify(title)}"
+    # Include the UTC run slot so multiple successful same-day runs create
+    # distinct posts instead of merging into a single day-level row.
+    run_slot = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M")
+    slug = f"{run_slot}-{_slugify(title)}"
     excerpt = _derive_excerpt(meta, body)
 
     row = {
@@ -864,7 +899,7 @@ def publish_to_supabase(full_markdown: str) -> str | None:
 # =============================================================
 # Default site URL for RSS links. Must match syndicate.py's default so RSS and
 # Reddit links point at the same host; always set BLOG_SITE_URL on the host.
-BLOG_SITE_URL = os.environ.get("BLOG_SITE_URL", "https://stackalicious.com")
+BLOG_SITE_URL = os.environ.get("BLOG_SITE_URL", "https://stackalicious.redlineai.ae")
 RSS_FEED_SLUG = "peptide-blog.xml"
 RSS_BUCKET    = "feeds"
 
@@ -923,9 +958,9 @@ def generate_rss(posts: list[dict], site_url: str = BLOG_SITE_URL) -> str:
         '     xmlns:atom="http://www.w3.org/2005/Atom"\n'
         '     xmlns:content="http://purl.org/rss/1.0/modules/content/">\n'
         "  <channel>\n"
-        "    <title>Peptide Science Daily</title>\n"
+        "    <title>Peptide Science Feed</title>\n"
         f"    <link>{feed_url}</link>\n"
-        "    <description>Daily roundups of peptide science research, auto-generated from PubMed.</description>\n"
+        "    <description>Frequent roundups of peptide science research, auto-generated from PubMed.</description>\n"
         "    <language>en</language>\n"
         f"    <lastBuildDate>{now_rfc822}</lastBuildDate>\n"
         f'    <atom:link href="{self_url}" rel="self" type="application/rss+xml"/>\n'
@@ -1233,6 +1268,10 @@ def main() -> None:
 
         time.sleep(0.4)  # NCBI politeness
         papers = fetch_papers(pmids)
+        papers, refusal_skips = filter_refusal_prone_papers(papers)
+        if refusal_skips:
+            skipped_pmids = ", ".join(p["pmid"] for p in refusal_skips)
+            print(f"  Safety     : skipped refusal-prone pathogen/vaccine papers ({skipped_pmids})")
         run_record["papers_used"] = len(papers)
         print(f"  Fetched    : {len(papers)} full records with usable abstracts")
 
@@ -1345,7 +1384,7 @@ def main() -> None:
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         prog="peptide-blog-agent",
-        description="Daily peptide-science blog agent. PubMed → Claude → fact-check → Supabase.",
+        description="Scheduled peptide-science blog agent. PubMed → Claude → fact-check → Supabase.",
     )
     ap.add_argument(
         "--once", action="store_true",
@@ -1362,7 +1401,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--healthcheck", action="store_true",
         help="Dead-man's-switch: exit non-zero if no successful run in "
-             "DEADMAN_MAX_AGE_HOURS (default 26h). Run from the watchdog timer.",
+             "DEADMAN_MAX_AGE_HOURS (default 4h). Run from the watchdog timer.",
     )
     return ap.parse_args()
 

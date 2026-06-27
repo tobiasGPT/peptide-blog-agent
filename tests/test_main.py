@@ -701,17 +701,17 @@ class TestRunIsStale:
         assert m.run_is_stale(two_hours_ago, self.NOW) is False
 
     def test_old_success_is_stale(self):
-        long_ago = self.NOW - timedelta(hours=27)
+        long_ago = self.NOW - timedelta(hours=5)
         assert m.run_is_stale(long_ago, self.NOW) is True
 
     def test_just_inside_window_not_stale(self):
-        # 25h59m old, threshold 26h -> still fresh.
-        edge = self.NOW - timedelta(hours=25, minutes=59)
+        # 3h59m old, threshold 4h -> still fresh.
+        edge = self.NOW - timedelta(hours=3, minutes=59)
         assert m.run_is_stale(edge, self.NOW) is False
 
     def test_just_outside_window_is_stale(self):
-        # 26h01m old, threshold 26h -> tripped.
-        edge = self.NOW - timedelta(hours=26, minutes=1)
+        # 4h01m old, threshold 4h -> tripped.
+        edge = self.NOW - timedelta(hours=4, minutes=1)
         assert m.run_is_stale(edge, self.NOW) is True
 
     def test_custom_threshold(self):
@@ -724,6 +724,20 @@ class TestRunIsStale:
         # and must be interpreted as UTC.
         naive_recent = (self.NOW - timedelta(hours=1)).replace(tzinfo=None)
         assert m.run_is_stale(naive_recent, self.NOW) is False
+
+
+# ============================================================
+# refusal-prone paper filter
+# ============================================================
+class TestRefusalPronePaperFilter:
+    def test_filters_orthopox_vaccine_abstracts(self):
+        papers = [
+            {"pmid": "1", "title": "Peptide delivery", "abstract": "Salmon calcitonin delivery."},
+            {"pmid": "2", "title": "A29L peptide vaccine", "abstract": "Monkeypox virus antigen."},
+        ]
+        kept, skipped = m.filter_refusal_prone_papers(papers)
+        assert [p["pmid"] for p in kept] == ["1"]
+        assert [p["pmid"] for p in skipped] == ["2"]
 
 
 # ---------------------------------------------------------------------------

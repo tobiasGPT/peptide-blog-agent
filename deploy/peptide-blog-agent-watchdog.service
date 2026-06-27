@@ -1,5 +1,5 @@
 [Unit]
-Description=Peptide blog agent dead-man's-switch — alert if no healthy run in ~26h
+Description=Peptide blog agent dead-man's-switch — alert if no healthy run in ~4h
 # The run unit's OnFailure catches runs that START and CRASH. This catches the
 # silent gap: the run that NEVER HAPPENED (timer disabled, box asleep past the
 # Persistent= window, daemon-reload that dropped the timer, etc.).

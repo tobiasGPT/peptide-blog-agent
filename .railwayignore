@@ -6,3 +6,4 @@ __pycache__/
 .DS_Store
 posts/
 agent.log
+run-log.jsonl

@@ -4,9 +4,9 @@
 #
 # Invoked by the OnFailure= hook of BOTH the run unit and the watchdog unit, so
 # it fires for two distinct failure classes:
-#   * peptide-blog-agent.service          -> a daily run started and crashed
+#   * peptide-blog-agent.service          -> a scheduled run started and crashed
 #   * peptide-blog-agent-watchdog.service -> the dead-man's-switch tripped
-#                                            (no healthy run in ~26h)
+#                                            (no healthy run in ~4h)
 #
 # $1 = the failed unit name (passed as %i by the templated alert unit).
 #

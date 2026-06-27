@@ -90,7 +90,7 @@ install -m 644 "${APP_DIR}/deploy/${AGENT_NAME}-alert@.service"    "/etc/systemd
 systemctl daemon-reload
 
 # Guard: never arm the schedule against an unfilled .env. A timer enabled with
-# template placeholders would just fire a guaranteed-failing run at 06:00 (and
+# template placeholders would just fire guaranteed-failing runs every 2 hours (and
 # now page you via the OnFailure alert). Detect leftover template markers and
 # install-but-don't-start until real secrets are in place.
 if grep -Eq 'SERVICE_ROLE_KEY_HERE|sk-ant-xxx|xxxxxxxxxxxx' "${APP_DIR}/.env"; then

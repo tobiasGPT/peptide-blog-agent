@@ -1,20 +1,20 @@
 # Peptide Science Blog Agent
 
-Autonomous pipeline that writes a daily peptide-science blog post for the stack-tracker
+Autonomous pipeline that writes peptide-science blog posts for the stack-tracker
 frontend. Runs on Railway as a scheduled job; pulls papers from PubMed, asks Claude to
 write the post, fact-checks it with a second model, publishes it to Supabase, then
 syndicates it to Reddit.
 
 ## What it does
 
-Every day at **06:00 UTC**, Railway spins up this service and runs `main.py`. The script:
+Every **2 hours** on the hour, Railway spins up this service and runs `main.py`. The script:
 
 1. **Looks up** every PMID already covered in past posts (queries `blog_posts.sources`)
 2. **Searches** PubMed with 7 different queries (peptide therapeutics,
    cell-penetrating peptide, peptide vaccine, GLP-1, etc.), merges the results,
    ranks by reciprocal-rank fusion, and removes anything already covered
 3. **Fetches** full abstracts + metadata via PubMed efetch
-4. **Drafts** an accessible daily roundup with Claude Sonnet 4.6 using a locked
+4. **Drafts** an accessible research roundup with Claude Sonnet 4.6 using a locked
    prompt structure (frontmatter → intro → 4-6 highlights → synthesis → references)
 5. **Fact-checks** every `###` section against its source abstract with Claude
    Haiku 4.5; flagged sections (and their reference entries) are stripped before
@@ -34,7 +34,7 @@ from PubMed/Anthropic/Supabase won't kill a run.
 
 ```
               ┌─────────────────────────────────────┐
-              │  Railway cron (0 6 * * * UTC)       │
+              │  Railway cron (0 */2 * * * UTC)     │
               │  project: rare-celebration          │
               │  service: peptide-blog-agent        │
               └─────────────────┬───────────────────┘
@@ -82,7 +82,7 @@ Environment variables (set in `.env` locally, in Railway for production):
 | `LOOKBACK_DAYS` | no | `1` | How far back to search PubMed |
 | `OVERFETCH_FACTOR` | no | `4` | Fetch `MAX_PAPERS * this` per query to give dedupe headroom |
 | `POSTS_DIR` | no | `posts` | Where local backup markdown goes |
-| `BLOG_SITE_URL` | no | placeholder | Public site URL used in RSS links + Reddit posts |
+| `BLOG_SITE_URL` | no | `https://stackalicious.redlineai.ae` | Public site URL used in RSS links + Reddit posts |
 | `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` / `REDDIT_USERNAME` / `REDDIT_PASSWORD` | no | — | Script-app OAuth for syndication; skipped when unset |
 | `REDDIT_SUBREDDIT` | no | `Stackalicious` | Target subreddit |
 | `SYNDICATE_MAX_AGE_DAYS` | no | `2` | Don't syndicate posts older than this |
@@ -104,7 +104,7 @@ python syndicate.py       # syndication only (retry a missed Reddit post)
 Expected output on a good run:
 
 ```
-[2026-06-10T06:00:00+00:00] Peptide blog agent
+[2026-06-10T08:00:00+00:00] Peptide blog agent
   Queries    : 7 (peptide therapeutics, therapeutic peptide, ...)
   Lookback   : 1 days
   Max papers : 12
@@ -121,7 +121,7 @@ Expected output on a good run:
 
 ## Hosting on a VPS (systemd timer)
 
-Because this is a stateless daily cron job, a plain VPS with a systemd timer is a
+Because this is a stateless scheduled job, a plain VPS with a systemd timer is a
 clean fit. Files live in `deploy/`. The pattern is **one `.service` + one `.timer`
 per agent** — a single timer does not run multiple agents; each pair is independent
 and they're all visible together via `systemctl list-timers`.
@@ -175,7 +175,7 @@ Setup (once):
      -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
      -H "content-type: application/json" -d '{"force": true}'
    ```
-3. Keep it fresh: have the daily agent POST `{"post_id": "<new row id>"}` to
+3. Keep it fresh: have the scheduled agent POST `{"post_id": "<new row id>"}` to
    `embed-posts` after each publish (or re-run the backfill on a schedule).
 
 Frontend call:
@@ -197,7 +197,7 @@ Schedule is set in `railway.json`:
 {
   "deploy": {
     "startCommand": "python main.py",
-    "cronSchedule": "0 6 * * *",
+    "cronSchedule": "0 */2 * * *",
     "restartPolicyType": "NEVER"
   }
 }

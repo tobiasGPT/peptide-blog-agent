@@ -34,7 +34,7 @@ REDDIT_PASSWORD      = os.environ.get("REDDIT_PASSWORD")
 REDDIT_SUBREDDIT     = os.environ.get("REDDIT_SUBREDDIT", "Stackalicious")
 REDDIT_USER_AGENT    = f"stackalicious-bot/1.0 by u/{os.environ.get('REDDIT_USERNAME', 'stackalicious')}"
 
-BLOG_SITE_URL = os.environ.get("BLOG_SITE_URL", "https://stackalicious.com")
+BLOG_SITE_URL = os.environ.get("BLOG_SITE_URL", "https://stackalicious.redlineai.ae")
 
 # Only syndicate recent posts — without this, marking today's post as
 # syndicated would make the next run pick up ever-older unsyndicated rows.

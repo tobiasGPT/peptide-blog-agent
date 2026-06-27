@@ -1,5 +1,5 @@
 [Unit]
-Description=Peptide blog agent — daily PubMed → Claude → fact-check → Supabase run
+Description=Peptide blog agent — every-2h PubMed → Claude → fact-check → Supabase run
 # Wait for real network connectivity before firing (the run makes outbound HTTPS calls)
 After=network-online.target
 Wants=network-online.target
