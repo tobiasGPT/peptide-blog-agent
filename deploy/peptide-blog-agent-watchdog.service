@@ -1,0 +1,27 @@
+[Unit]
+Description=Peptide blog agent dead-man's-switch — alert if no healthy run in ~4h
+# The run unit's OnFailure catches runs that START and CRASH. This catches the
+# silent gap: the run that NEVER HAPPENED (timer disabled, box asleep past the
+# Persistent= window, daemon-reload that dropped the timer, etc.).
+After=network-online.target
+Wants=network-online.target
+# A stale result exits non-zero -> this unit fails -> the alert fires.
+OnFailure=peptide-blog-agent-alert@%n.service
+
+[Service]
+Type=oneshot
+User=agent
+Group=agent
+WorkingDirectory=/opt/agents/peptide-blog-agent
+# main.py loads ./.env via python-dotenv (same as the run unit), so it gets the
+# Supabase service_role key it needs to read agent_runs.
+ExecStart=/opt/agents/peptide-blog-agent/.venv/bin/python main.py --healthcheck
+
+# Same light hardening as the run unit.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/agents/peptide-blog-agent
+
+# Triggered by its .timer — no [Install] section needed.

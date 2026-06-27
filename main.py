@@ -4,7 +4,7 @@ Peptide Science Blog Agent
 1. Runs multiple PubMed queries in parallel (peptide therapeutics, CPPs, vaccines, GLP-1, etc.)
 2. Merges + dedupes by PMID, filters out any paper already covered in past posts.
 3. Fetches full abstracts for the top N remaining.
-4. Claude drafts an accessible daily roundup blog post.
+4. Claude drafts an accessible peptide research roundup blog post.
 5. A second, cheaper model fact-checks every section against its source abstract;
    flagged sections are stripped before publish.
 6. Saves to ./posts/ and upserts into the Supabase `blog_posts` table.
@@ -12,7 +12,7 @@ Peptide Science Blog Agent
 8. Hands off to syndicate.py, which distributes published posts (Reddit) from the DB.
 
 Every HTTP call is wrapped in retry-with-exponential-backoff so a single 503 from
-PubMed/Anthropic/Supabase doesn't kill a daily run.
+PubMed/Anthropic/Supabase doesn't kill a run.
 """
 
 import argparse
@@ -24,6 +24,7 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 from xml.etree import ElementTree as ET
 
 import httpx
@@ -39,6 +40,11 @@ ANTHROPIC_API_KEY         = os.environ["ANTHROPIC_API_KEY"]
 NCBI_API_KEY              = os.environ.get("NCBI_API_KEY")               # optional, bumps rate limit 3→10 req/s
 MAX_PAPERS                = int(os.environ.get("MAX_PAPERS", "12"))
 LOOKBACK_DAYS             = int(os.environ.get("LOOKBACK_DAYS", "1"))
+# Draft generation: if the model returns a thin/empty draft (an occasional
+# near-empty response with no frontmatter), regenerate instead of crashing
+# the whole run. validate_draft() remains the final backstop.
+DRAFT_MAX_ATTEMPTS        = int(os.environ.get("DRAFT_MAX_ATTEMPTS", "3"))
+DRAFT_RETRY_SLEEP         = float(os.environ.get("DRAFT_RETRY_SLEEP", "2"))
 POSTS_DIR                 = Path(os.environ.get("POSTS_DIR", "posts"))
 CONTACT_EMAIL             = os.environ.get("CONTACT_EMAIL", "tobias@viviandco.com")
 
@@ -53,6 +59,10 @@ def is_draft_mode() -> bool:
 # Local run log (last 30 runs, newline-delimited JSON)
 RUN_LOG_PATH              = Path(os.environ.get("RUN_LOG_PATH", "run-log.jsonl"))
 RUN_LOG_KEEP              = 30
+
+# Dead-man's-switch: alert if no successful run in this many hours. Default 4h
+# = every-2h cadence + one missed slot / runtime grace.
+DEADMAN_MAX_AGE_HOURS     = float(os.environ.get("DEADMAN_MAX_AGE_HOURS", "4"))
 
 EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 
@@ -76,6 +86,16 @@ SEARCH_QUERIES = [
 
 # We overfetch from PubMed so the dedupe/filter stage has headroom.
 OVERFETCH_FACTOR = int(os.environ.get("OVERFETCH_FACTOR", "4"))
+
+# Anthropic's policy layer can return a no-content refusal for certain pathogen
+# vaccine abstracts even when the requested output is neutral research reporting.
+# Drop those before drafting so one refusal-prone paper does not blank the run.
+REFUSAL_PRONE_TERMS = (
+    "monkeypox",
+    "mpox",
+    "smallpox",
+    "orthopox",
+)
 
 
 # =============================================================
@@ -334,9 +354,32 @@ def dedupe_by_title(papers: list[dict]) -> list[dict]:
     return kept
 
 
+def is_refusal_prone_paper(paper: dict) -> bool:
+    text = f"{paper.get('title') or ''}\n{paper.get('abstract') or ''}".lower()
+    return any(term in text for term in REFUSAL_PRONE_TERMS)
+
+
+def filter_refusal_prone_papers(papers: list[dict]) -> tuple[list[dict], list[dict]]:
+    skipped = [p for p in papers if is_refusal_prone_paper(p)]
+    kept = [p for p in papers if not is_refusal_prone_paper(p)]
+    return kept, skipped
+
+
 # =============================================================
 # 4. WRITE — Claude drafts the blog post
 # =============================================================
+def _today_utc() -> str:
+    """Current date as YYYY-MM-DD in UTC.
+
+    Used for the frontmatter `date`, the `posts/` filename, and the publish
+    slug so they all agree with the UTC PubMed search window and the UTC run
+    timestamp. A non-UTC host using naive datetime.now() could stamp a
+    different calendar day near midnight, which would change the slug and
+    defeat same-day upsert idempotency (a re-run would insert a 2nd row).
+    """
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
 def write_post(papers: list[dict]) -> tuple[str, dict]:
     """
     Draft a post from the given papers. Returns (markdown, usage_dict) where
@@ -355,12 +398,17 @@ def write_post(papers: list[dict]) -> tuple[str, dict]:
         for p in papers
     )
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = _today_utc()
     pmids_csv = ", ".join(p["pmid"] for p in papers)
 
-    prompt = f"""You are a science writer specializing in peptide research. Write a daily blog post covering the latest peptide science papers.
+    prompt = f"""You are a science writer specializing in peptide research. Write a fresh blog post covering the latest peptide science papers.
 
-Below are {len(papers)} recent papers from PubMed. Write an engaging, accurate blog post for an educated-but-non-specialist audience (think: informed biohackers, longevity enthusiasts, health startup founders).
+This is research journalism only. Do not give medical advice, personal health guidance,
+protocols, prescribing suggestions, sourcing advice, dose advice, or recommendations
+for self-experimentation. Report what the papers studied and why the research direction
+matters scientifically.
+
+Below are {len(papers)} recent papers from PubMed. Write an engaging, accurate blog post for an educated-but-non-specialist science audience.
 
 === PAPERS ===
 {paper_dump}
@@ -371,29 +419,30 @@ Write the post in this EXACT structure with YAML frontmatter:
 ---
 title: "<MAXIMUM 60 CHARACTERS. Punchy, specific, concrete. One clear hook — not a list. NO colons. NO 'A Week in X' patterns. Examples of good titles: 'Stapling Insulin for Oral Delivery', 'The 2-Charge Cell-Penetrating Peptide', 'Nanodiscs Get a Structural Close-Up'. Examples of bad titles: 'Smarter Peptides, Better Delivery, and Surprising Discoveries', 'This Week in Peptide Science: Multiple Breakthroughs'>"
 date: {today_str}
-tags: [peptides, research, daily-roundup]
+tags: [peptides, research, roundup]
 sources: [{pmids_csv}]
 excerpt: "<one-sentence summary under 240 characters, punchy, third-person, for the blog list view>"
 ---
 
 # <same title>
 
-## Today in Peptide Science
-One-paragraph intro framing why today's research matters. Be specific about themes you see across the papers.
+## Current Signal
+One-paragraph intro framing why this research batch matters. Be specific about themes you see across the papers.
 
 ## The Highlights
-Pick ONLY papers that are genuinely about peptide science (peptide therapeutics, peptide
-biology, peptide chemistry, peptide-based diagnostics/vaccines/delivery). Silently skip
-any paper that is off-topic, tangential, or whose abstract is too thin to summarize
+Pick ONLY papers that are genuinely about peptide science or peptide-adjacent biology:
+peptide therapeutics, peptide hormones, GLP-1/insulin/calcitonin pathways, peptide
+chemistry, peptide vaccines, peptide-based diagnostics, and peptide delivery. Silently
+skip any paper that is off-topic, tangential, or whose abstract is too thin to summarize
 accurately — do not mention it anywhere in the post.
 
-For the 4–6 strongest peptide-focused papers, write a subsection:
+For the 3–6 strongest qualifying papers, write a subsection:
 
 ### <shortened paper title>
 2–3 paragraphs in plain language covering:
 - What they did (the experiment / approach)
 - What they found (specific results, with numbers when given)
-- Why it matters (practical implication)
+- Why it matters (scientific or translational research implication)
 - Cite inline as [PMID:12345](url)
 
 ## Where the Field Is Heading
@@ -410,23 +459,60 @@ HARD RULES:
 - Only state findings that appear in the provided abstracts. Never invent data.
 - Explain jargon in parentheses the first time you use it.
 - No hedging fluff ("could potentially maybe suggest"). Be confident or omit the claim.
+- No medical advice, dosing guidance, protocols, prescribing language, or personal recommendations.
 - If a paper is off-topic or has a thin abstract, skip it silently — do not reference it,
   do not mention it, do not allude to it. It simply does not exist in your output.
 - References section must EXACTLY match the papers you wrote ### subsections for. No extras.
 - The `excerpt:` field in frontmatter is MANDATORY and must be under 240 characters.
+- Never return an empty response. If only 3 papers qualify, write a 3-highlight roundup.
 - Output ONLY the markdown, starting with the `---` frontmatter. No preamble."""
 
-    resp = client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=8192,
-        messages=[{"role": "user", "content": prompt}],
-    )
+    def _draft_once() -> tuple[str, dict]:
+        resp = client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=8192,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        usage = {
+            "input_tokens":  getattr(resp.usage, "input_tokens", None) if resp.usage else None,
+            "output_tokens": getattr(resp.usage, "output_tokens", None) if resp.usage else None,
+        }
+        text = next((b.text for b in resp.content if b.type == "text"), "")
+        if not text.strip():
+            block_types = ",".join(getattr(b, "type", "?") for b in resp.content)
+            print(f"    draft debug: stop={getattr(resp, 'stop_reason', None)} blocks={block_types or 'none'}")
+        return text.strip(), usage
+
+    def _looks_complete(md: str) -> bool:
+        # A real draft opens with a YAML frontmatter block and has substance.
+        # The failure mode we retry past is an occasional near-empty response
+        # (a handful of output tokens, no frontmatter) that would otherwise
+        # raise DraftTooThinError and crash the whole run.
+        return md.startswith("---") and md.count("---") >= 2 and len(md) >= 1500
+
+    last_text, last_usage = "", {"input_tokens": None, "output_tokens": None}
+    total_in = total_out = 0
+    for attempt in range(1, DRAFT_MAX_ATTEMPTS + 1):
+        last_text, last_usage = _draft_once()
+        total_in  += last_usage.get("input_tokens") or 0
+        total_out += last_usage.get("output_tokens") or 0
+        if _looks_complete(last_text):
+            break
+        print(
+            f"    draft attempt {attempt}/{DRAFT_MAX_ATTEMPTS} came back thin "
+            f"({len(last_text)} chars, out={last_usage.get('output_tokens')})"
+            + (" — retrying" if attempt < DRAFT_MAX_ATTEMPTS
+               else " — out of attempts, handing to validator")
+        )
+        if attempt < DRAFT_MAX_ATTEMPTS:
+            time.sleep(DRAFT_RETRY_SLEEP)
+
+    # Report cumulative token spend across attempts so the run record is honest.
     usage = {
-        "input_tokens":  getattr(resp.usage, "input_tokens", None) if resp.usage else None,
-        "output_tokens": getattr(resp.usage, "output_tokens", None) if resp.usage else None,
+        "input_tokens":  total_in  or last_usage.get("input_tokens"),
+        "output_tokens": total_out or last_usage.get("output_tokens"),
     }
-    text = next((b.text for b in resp.content if b.type == "text"), "")
-    return text.strip(), usage
+    return last_text, usage
 
 
 class DraftTooThinError(Exception):
@@ -461,6 +547,24 @@ def check_for_secrets(text: str) -> None:
             raise SecretLeakError(f"draft contains suspected secret matching {pat.pattern!r} ({preview})")
 
 
+def redact_secrets(text: str) -> str:
+    """
+    Mask any secret-like substring so a draft can be safely dumped to logs.
+
+    The rejected/unpublished-draft dumps print the raw post to stdout (Railway /
+    journal) for recovery — but a draft is rejected for being *thin*, which fires
+    BEFORE check_for_secrets runs, so an unscanned draft could otherwise carry a
+    leaked key straight into the logs. Redact first, then it's safe to print.
+    Keeps a 4-char head as a debugging hint; the full secret never survives.
+    """
+    def _mask(m: "re.Match[str]") -> str:
+        return f"«REDACTED:{m.group(0)[:4]}…»"
+
+    for pat in _SECRET_PATTERNS:
+        text = pat.sub(_mask, text)
+    return text
+
+
 def validate_draft(draft: str) -> None:
     """
     Reject obviously broken drafts so they never reach Supabase:
@@ -490,6 +594,30 @@ def validate_draft(draft: str) -> None:
 # =============================================================
 FACT_CHECK_MODEL = "claude-haiku-4-5"
 
+# Structured-output schema for the fact-check pass. Constraining the response to
+# this JSON schema makes the verifier's output guaranteed-parseable — the old
+# free-text path could return prose, fences, or a malformed object and crash the
+# run on json.loads. (Haiku 4.5 supports output_config.format.)
+_FACT_CHECK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "violations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "pmid": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["pmid", "reason"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["violations"],
+    "additionalProperties": False,
+}
+
 _PMID_CITATION_RE = re.compile(r"PMID:\s*(\d+)")
 _H3_BLOCK_RE = re.compile(r"^###\s.*?(?=^###\s|^##\s|\Z)", re.MULTILINE | re.DOTALL)
 _REF_LINE_RE = re.compile(r"^\d+\.\s")
@@ -518,7 +646,16 @@ def remove_sections_for_pmids(markdown: str, bad_pmids: set[str]) -> str:
 
     cleaned = _H3_BLOCK_RE.sub(lambda m: m.group(0) if _keep(m.group(0)) else "", markdown)
 
-    # Rebuild the References list: drop flagged entries, renumber the rest.
+    # PMIDs still cited by a surviving ### subsection. References are rebuilt
+    # from THIS set — not "not in bad_pmids" — so a reference can't outlive the
+    # section it belonged to. Example: a section co-citing a good paper and a
+    # flagged one is removed whole; keying refs on `not bad` would leave the
+    # good paper's reference as an orphan pointing at a section that's gone, and
+    # the body/references would desync. Keying on the surviving set drops it.
+    surviving: set[str] = set()
+    for block in _H3_BLOCK_RE.findall(cleaned):
+        surviving.update(extract_cited_pmids(block))
+
     lines = cleaned.splitlines()
     out: list[str] = []
     ref_n = 0
@@ -528,7 +665,9 @@ def remove_sections_for_pmids(markdown: str, bad_pmids: set[str]) -> str:
             in_refs = "references" in line.lower()
             ref_n = 0
         if in_refs and _REF_LINE_RE.match(line):
-            if any(p in bad_pmids for p in extract_cited_pmids(line)):
+            cited = extract_cited_pmids(line)
+            # Keep a reference only if every PMID it cites is still in the body.
+            if not cited or not all(p in surviving for p in cited):
                 continue
             ref_n += 1
             line = _REF_LINE_RE.sub(f"{ref_n}. ", line, count=1)
@@ -556,6 +695,36 @@ def derive_sources_from_body(markdown: str) -> str:
     _, body = parse_frontmatter(markdown)
     cited = extract_cited_pmids(body)
     return rewrite_sources(markdown, cited) if cited else markdown
+
+
+# Hosts allowed to appear as links in a published post. Everything is a citation
+# to a paper, so only PubMed and DOI resolvers are legitimate.
+_ALLOWED_LINK_HOSTS = {
+    "pubmed.ncbi.nlm.nih.gov",
+    "www.ncbi.nlm.nih.gov",
+    "ncbi.nlm.nih.gov",
+    "doi.org",
+    "dx.doi.org",
+}
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(\s*(https?://[^)\s]+)\s*\)")
+
+
+def strip_untrusted_links(markdown: str) -> str:
+    """Defang markdown links to any non-citation host.
+
+    PubMed abstracts are attacker-influenceable (anyone can get a paper, preprint,
+    or erratum indexed) and flow verbatim into the auto-published post and the
+    auto-syndicated Reddit body. An injected ``[click here](http://evil)`` is
+    "supported by" its own source, so the claim-level fact-check won't catch it.
+    Keep only PubMed/DOI citation links; collapse every other link to its visible
+    text, dropping the URL.
+    """
+    def _sub(mo: "re.Match[str]") -> str:
+        text, url = mo.group(1), mo.group(2)
+        host = (urlparse(url).hostname or "").lower()
+        return mo.group(0) if host in _ALLOWED_LINK_HOSTS else text
+
+    return _MD_LINK_RE.sub(_sub, markdown)
 
 
 def parse_fact_check_response(text: str) -> list[dict]:
@@ -613,6 +782,7 @@ Use an empty violations list if every section checks out."""
         model=FACT_CHECK_MODEL,
         max_tokens=2000,
         messages=[{"role": "user", "content": prompt}],
+        output_config={"format": {"type": "json_schema", "schema": _FACT_CHECK_SCHEMA}},
     )
     text = next((b.text for b in resp.content if b.type == "text"), "")
     return parse_fact_check_response(text)
@@ -623,8 +793,8 @@ Use an empty violations list if every section checks out."""
 # =============================================================
 def save_post(content: str) -> Path:
     POSTS_DIR.mkdir(parents=True, exist_ok=True)
-    date = datetime.now().strftime("%Y-%m-%d")
-    path = POSTS_DIR / f"{date}-peptide-roundup.md"
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M")
+    path = POSTS_DIR / f"{stamp}-peptide-roundup.md"
     path.write_text(content, encoding="utf-8")
     return path
 
@@ -684,9 +854,12 @@ def publish_to_supabase(full_markdown: str) -> str | None:
         return None
 
     meta, body = parse_frontmatter(full_markdown)
-    title = meta.get("title") or f"Peptide Roundup — {datetime.now():%Y-%m-%d}"
-    date_str = meta.get("date") or datetime.now().strftime("%Y-%m-%d")
-    slug = f"{date_str}-{_slugify(title)}"
+    title = meta.get("title") or f"Peptide Roundup — {_today_utc()}"
+    date_str = meta.get("date") or _today_utc()
+    # Include the UTC run slot so multiple successful same-day runs create
+    # distinct posts instead of merging into a single day-level row.
+    run_slot = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M")
+    slug = f"{run_slot}-{_slugify(title)}"
     excerpt = _derive_excerpt(meta, body)
 
     row = {
@@ -696,7 +869,11 @@ def publish_to_supabase(full_markdown: str) -> str | None:
         "excerpt":      excerpt,
         "tags":         meta.get("tags") or ["peptides", "research"],
         "sources":      meta.get("sources") or [],
-        "published_at": f"{date_str}T00:00:00Z",
+        # Real publish instant (UTC), not midnight-of-date. Per-date midnight
+        # ties made "newest unsyndicated post" (order=published_at.desc) and the
+        # RSS ordering non-deterministic, so a re-run/backfill could syndicate
+        # the wrong post to Reddit. A precise timestamp gives a stable order.
+        "published_at": datetime.now(timezone.utc).isoformat(),
     }
 
     headers = {
@@ -720,9 +897,9 @@ def publish_to_supabase(full_markdown: str) -> str | None:
 # =============================================================
 # 6b. RSS FEED — generate and upload to Supabase Storage (Task 49)
 # =============================================================
-# Default site URL for RSS links. Override with BLOG_SITE_URL env var
-# once stack-tracker is hosted somewhere public.
-BLOG_SITE_URL = os.environ.get("BLOG_SITE_URL", "https://stack-tracker.local")
+# Default site URL for RSS links. Must match syndicate.py's default so RSS and
+# Reddit links point at the same host; always set BLOG_SITE_URL on the host.
+BLOG_SITE_URL = os.environ.get("BLOG_SITE_URL", "https://stackalicious.redlineai.ae")
 RSS_FEED_SLUG = "peptide-blog.xml"
 RSS_BUCKET    = "feeds"
 
@@ -781,9 +958,9 @@ def generate_rss(posts: list[dict], site_url: str = BLOG_SITE_URL) -> str:
         '     xmlns:atom="http://www.w3.org/2005/Atom"\n'
         '     xmlns:content="http://purl.org/rss/1.0/modules/content/">\n'
         "  <channel>\n"
-        "    <title>Peptide Science Daily</title>\n"
+        "    <title>Peptide Science Feed</title>\n"
         f"    <link>{feed_url}</link>\n"
-        "    <description>Daily roundups of peptide science research, auto-generated from PubMed.</description>\n"
+        "    <description>Frequent roundups of peptide science research, auto-generated from PubMed.</description>\n"
         "    <language>en</language>\n"
         f"    <lastBuildDate>{now_rfc822}</lastBuildDate>\n"
         f'    <atom:link href="{self_url}" rel="self" type="application/rss+xml"/>\n'
@@ -932,6 +1109,93 @@ def log_run(record: dict) -> None:
         print(f"    supabase run-log failed (non-fatal): {e}")
 
 
+def run_is_stale(
+    latest_success_at: "datetime | None",
+    now: datetime,
+    max_age_hours: float = DEADMAN_MAX_AGE_HOURS,
+) -> bool:
+    """
+    Dead-man's-switch core: True means "trip the alarm".
+
+    Returns True when there is NO recorded successful run, or the most recent
+    one is older than max_age_hours. A oneshot OnFailure= hook only catches runs
+    that started and failed; this catches the silent case where a run never
+    happened at all (timer disabled, box asleep past the persist window, etc.).
+
+    PostgREST can hand back tz-naive timestamps — treat those as UTC.
+    """
+    if latest_success_at is None:
+        return True
+    if latest_success_at.tzinfo is None:
+        latest_success_at = latest_success_at.replace(tzinfo=timezone.utc)
+    return (now - latest_success_at) > timedelta(hours=max_age_hours)
+
+
+def fetch_latest_success_at() -> "datetime | None":
+    """
+    Read the timestamp of the most recent HEALTHY agent_runs row from Supabase.
+
+    "Healthy" = the agent actually ran to a clean finish: status 'success' OR
+    'skipped_empty' (a no-new-papers day is a normal, correct run). 'error' rows
+    are excluded — those are caught by the run unit's own OnFailure= hook; this
+    switch is for the silent case where no run happened at all.
+
+    Returns None if there are none (or Supabase is unreachable — a connectivity
+    failure SHOULD trip the switch, not silently pass).
+    """
+    if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
+        raise RuntimeError("Supabase credentials not set; cannot run health check")
+    headers = {
+        "apikey":        SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+    }
+    r = httpx.get(
+        f"{SUPABASE_URL}/rest/v1/agent_runs",
+        headers=headers,
+        params={
+            "select":  "started_at,finished_at,status",
+            "agent":   "eq.peptide-blog-agent",
+            "status":  "in.(success,skipped_empty)",
+            "order":   "started_at.desc",
+            "limit":   "1",
+        },
+        timeout=15,
+    )
+    r.raise_for_status()
+    rows = r.json()
+    if not rows:
+        return None
+    ts = rows[0].get("finished_at") or rows[0].get("started_at")
+    if not ts:
+        return None
+    # PostgREST returns ISO 8601; normalise a trailing 'Z' for fromisoformat.
+    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
+def healthcheck() -> int:
+    """
+    Dead-man's-switch entrypoint (`main.py --healthcheck`). Exits non-zero when
+    the last successful run is stale (or unknown) so the watchdog systemd unit
+    is marked failed and its OnFailure= alert fires. Exit 0 = healthy.
+    """
+    now = datetime.now(timezone.utc)
+    try:
+        latest = fetch_latest_success_at()
+    except Exception as e:
+        print(f"  HEALTHCHECK: could not read agent_runs ({type(e).__name__}: {e}) — treating as STALE")
+        return 1
+    if run_is_stale(latest, now):
+        if latest is None:
+            print(f"  HEALTHCHECK: STALE — no successful run on record (threshold {DEADMAN_MAX_AGE_HOURS}h)")
+        else:
+            age_h = (now - latest).total_seconds() / 3600
+            print(f"  HEALTHCHECK: STALE — last success {age_h:.1f}h ago (threshold {DEADMAN_MAX_AGE_HOURS}h)")
+        return 1
+    age_h = (now - latest).total_seconds() / 3600
+    print(f"  HEALTHCHECK: ok — last success {age_h:.1f}h ago (threshold {DEADMAN_MAX_AGE_HOURS}h)")
+    return 0
+
+
 def embed_post(post_id: str) -> None:
     """
     Trigger the RAG `embed-posts` edge function for one freshly-published post so
@@ -1004,6 +1268,10 @@ def main() -> None:
 
         time.sleep(0.4)  # NCBI politeness
         papers = fetch_papers(pmids)
+        papers, refusal_skips = filter_refusal_prone_papers(papers)
+        if refusal_skips:
+            skipped_pmids = ", ".join(p["pmid"] for p in refusal_skips)
+            print(f"  Safety     : skipped refusal-prone pathogen/vaccine papers ({skipped_pmids})")
         run_record["papers_used"] = len(papers)
         print(f"  Fetched    : {len(papers)} full records with usable abstracts")
 
@@ -1018,6 +1286,11 @@ def main() -> None:
         print(f"  Claude     : drafted {len(post):,} chars (in={usage.get('input_tokens')}, out={usage.get('output_tokens')})")
         run_record["input_tokens"]  = usage.get("input_tokens")
         run_record["output_tokens"] = usage.get("output_tokens")
+
+        # Defang any non-citation link the model may have copied out of an
+        # (attacker-influenceable) PubMed abstract, before it can be published
+        # or syndicated. Runs before fact-check so every downstream copy is clean.
+        post = strip_untrusted_links(post)
 
         # Verification pass: check each section's claims against its abstract,
         # strip anything the verifier flags. A verifier outage is non-fatal
@@ -1046,9 +1319,10 @@ def main() -> None:
             validate_draft(post)
         except DraftTooThinError as e:
             print(f"  REJECTED   : {e}")
-            # Dump the draft to stdout so it's recoverable from Railway logs
+            # Dump the draft to stdout so it's recoverable from Railway logs.
+            # Redact first: rejection (too-thin) fires before the secret scan.
             print("  ---- rejected draft start ----")
-            print(post)
+            print(redact_secrets(post))
             print("  ---- rejected draft end ----")
             raise
 
@@ -1065,7 +1339,7 @@ def main() -> None:
                 # so Railway's logs hold a recoverable copy of the post.
                 print(f"  Supabase   : PUBLISH FAILED — {publish_err}")
                 print("  ---- unpublished draft start ----")
-                print(post)
+                print(redact_secrets(post))
                 print("  ---- unpublished draft end ----")
                 raise
 
@@ -1110,7 +1384,7 @@ def main() -> None:
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         prog="peptide-blog-agent",
-        description="Daily peptide-science blog agent. PubMed → Claude → fact-check → Supabase.",
+        description="Scheduled peptide-science blog agent. PubMed → Claude → fact-check → Supabase.",
     )
     ap.add_argument(
         "--once", action="store_true",
@@ -1124,6 +1398,11 @@ def parse_args() -> argparse.Namespace:
         "--dry-search", action="store_true",
         help="Only run PubMed search + dedupe, print PMIDs, skip Claude. Costs $0.",
     )
+    ap.add_argument(
+        "--healthcheck", action="store_true",
+        help="Dead-man's-switch: exit non-zero if no successful run in "
+             "DEADMAN_MAX_AGE_HOURS (default 4h). Run from the watchdog timer.",
+    )
     return ap.parse_args()
 
 
@@ -1131,6 +1410,9 @@ if __name__ == "__main__":
     args = parse_args()
     if args.draft:
         os.environ["DRAFT_MODE"] = "1"
+
+    if args.healthcheck:
+        sys.exit(healthcheck())
 
     if args.dry_search:
         covered = fetch_covered_pmids()

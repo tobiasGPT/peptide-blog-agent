@@ -12,6 +12,8 @@ the utilities that are easy to get wrong silently.
 import os
 import re
 import sys
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 # Ensure repo root is importable when pytest runs from tests/
@@ -330,6 +332,30 @@ class TestCheckForSecrets:
         with pytest.raises(m.SecretLeakError):
             m.check_for_secrets("token: shpat_abc123def456ghi789jkl012mno345pqr")
 
+    def test_redact_clean_text_unchanged(self):
+        txt = "A normal blog paragraph about GLP-1 agonists. See [1]."
+        assert m.redact_secrets(txt) == txt
+
+    def test_redact_anthropic_key_removed(self):
+        key = "sk-ant-abc123def456ghi789jkl012"
+        out = m.redact_secrets(f"oops the key is {key} in the body")
+        assert key not in out
+        assert "REDACTED" in out
+        assert "oops the key is" in out  # surrounding text preserved
+
+    def test_redact_jwt_removed(self):
+        jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9abcdef"
+        out = m.redact_secrets(f"token={jwt}")
+        assert jwt not in out
+        assert "REDACTED" in out
+
+    def test_redact_multiple_secrets(self):
+        txt = "sk-ant-abc123def456ghi789jkl012 and ghp_" + "a" * 32
+        out = m.redact_secrets(txt)
+        assert "sk-ant-abc123" not in out
+        assert "ghp_aaaa" not in out
+        assert out.count("REDACTED") >= 2
+
     def test_github_pat_caught(self):
         with pytest.raises(m.SecretLeakError):
             m.check_for_secrets("ghp_1234567890abcdefghijklmnopqrstuvwxyz")
@@ -526,6 +552,43 @@ Good claims [PMID:3](u).
         h3 = len(re.findall(r"^###\s", out, flags=re.MULTILINE))
         assert h3 == 1
 
+    def _draft_multi(self):
+        # A section co-citing a good (1) and a bad (2) PMID, plus a clean solo
+        # section (3). Flagging 2 must remove the whole combined section AND
+        # PMID 1's reference — references are rebuilt from surviving sections,
+        # so a good paper's reference can't outlive the section it lived in.
+        return """---
+title: x
+sources: [1, 2, 3]
+---
+
+# Title
+
+## The Highlights
+
+### Combined section
+Compares [PMID:1](u) and [PMID:2](u).
+
+### Solo paper
+Just [PMID:3](u).
+
+## References
+
+1. A. *One*. J (2026). [PMID:1](u)
+2. B. *Two*. J (2026). [PMID:2](u)
+3. C. *Three*. J (2026). [PMID:3](u)
+"""
+
+    def test_multi_pmid_section_drops_orphan_reference(self):
+        out = m.remove_sections_for_pmids(self._draft_multi(), {"2"})
+        assert "Combined section" not in out      # whole section gone
+        assert "*Two*" not in out                  # flagged paper's ref gone
+        assert "*One*" not in out                  # co-cited good paper's ref also gone (no orphan)
+        assert "1. C. *Three*" in out              # only the surviving section's ref, renumbered to 1
+        # body and references agree: one ### section, one reference line
+        assert len(re.findall(r"^###\s", out, flags=re.MULTILINE)) == 1
+        assert len(re.findall(r"^\d+\.\s", out, flags=re.MULTILINE)) == 1
+
 
 # ============================================================
 # parse_fact_check_response
@@ -553,6 +616,30 @@ class TestParseFactCheck:
     def test_entries_without_pmid_dropped(self):
         out = m.parse_fact_check_response('{"violations": [{"reason": "no pmid"}, {"pmid": "9"}]}')
         assert out == [{"pmid": "9"}]
+
+
+# ============================================================
+# strip_untrusted_links (prompt-injection defense)
+# ============================================================
+class TestStripUntrustedLinks:
+    def test_keeps_pubmed_and_doi(self):
+        md = "See [PMID:1](https://pubmed.ncbi.nlm.nih.gov/1) and [paper](https://doi.org/10.1/x)."
+        assert m.strip_untrusted_links(md) == md
+
+    def test_strips_foreign_link_keeps_text(self):
+        md = "Click [here](http://evil.example/x) now."
+        assert m.strip_untrusted_links(md) == "Click here now."
+
+    def test_strips_mixed_keeps_citation(self):
+        md = "[ok](https://doi.org/10.1) [bad](https://evil.co/p)"
+        assert m.strip_untrusted_links(md) == "[ok](https://doi.org/10.1) bad"
+
+    def test_lookalike_host_stripped(self):
+        md = "[x](https://pubmed.ncbi.nlm.nih.gov.evil.co/1)"
+        assert m.strip_untrusted_links(md) == "x"
+
+    def test_no_links_unchanged(self):
+        assert m.strip_untrusted_links("plain text, no links") == "plain text, no links"
 
 
 # ============================================================
@@ -597,3 +684,135 @@ class TestIsDraftMode:
     def test_env_zero(self, monkeypatch):
         monkeypatch.setenv("DRAFT_MODE", "0")
         assert m.is_draft_mode() is False
+
+
+# ============================================================
+# run_is_stale  (dead-man's-switch core)
+# ============================================================
+class TestRunIsStale:
+    NOW = datetime(2026, 6, 16, 12, 0, 0, tzinfo=timezone.utc)
+
+    def test_no_success_ever_is_stale(self):
+        # Never recorded a successful run -> the switch must trip.
+        assert m.run_is_stale(None, self.NOW) is True
+
+    def test_recent_success_not_stale(self):
+        two_hours_ago = self.NOW - timedelta(hours=2)
+        assert m.run_is_stale(two_hours_ago, self.NOW) is False
+
+    def test_old_success_is_stale(self):
+        long_ago = self.NOW - timedelta(hours=5)
+        assert m.run_is_stale(long_ago, self.NOW) is True
+
+    def test_just_inside_window_not_stale(self):
+        # 3h59m old, threshold 4h -> still fresh.
+        edge = self.NOW - timedelta(hours=3, minutes=59)
+        assert m.run_is_stale(edge, self.NOW) is False
+
+    def test_just_outside_window_is_stale(self):
+        # 4h01m old, threshold 4h -> tripped.
+        edge = self.NOW - timedelta(hours=4, minutes=1)
+        assert m.run_is_stale(edge, self.NOW) is True
+
+    def test_custom_threshold(self):
+        five_hours_ago = self.NOW - timedelta(hours=5)
+        assert m.run_is_stale(five_hours_ago, self.NOW, max_age_hours=4) is True
+        assert m.run_is_stale(five_hours_ago, self.NOW, max_age_hours=6) is False
+
+    def test_naive_timestamp_treated_as_utc(self):
+        # Supabase/PostgREST timestamps can come back tz-naive; must not crash
+        # and must be interpreted as UTC.
+        naive_recent = (self.NOW - timedelta(hours=1)).replace(tzinfo=None)
+        assert m.run_is_stale(naive_recent, self.NOW) is False
+
+
+# ============================================================
+# refusal-prone paper filter
+# ============================================================
+class TestRefusalPronePaperFilter:
+    def test_filters_orthopox_vaccine_abstracts(self):
+        papers = [
+            {"pmid": "1", "title": "Peptide delivery", "abstract": "Salmon calcitonin delivery."},
+            {"pmid": "2", "title": "A29L peptide vaccine", "abstract": "Monkeypox virus antigen."},
+        ]
+        kept, skipped = m.filter_refusal_prone_papers(papers)
+        assert [p["pmid"] for p in kept] == ["1"]
+        assert [p["pmid"] for p in skipped] == ["2"]
+
+
+# ---------------------------------------------------------------------------
+# write_post draft-retry  (regression: DraftTooThinError crash on thin drafts)
+# ---------------------------------------------------------------------------
+class _FakeUsage:
+    def __init__(self, i, o):
+        self.input_tokens = i
+        self.output_tokens = o
+
+
+class _FakeBlock:
+    def __init__(self, text):
+        self.type = "text"
+        self.text = text
+
+
+class _FakeResp:
+    def __init__(self, text, i=100, o=50):
+        self.content = [_FakeBlock(text)]
+        self.usage = _FakeUsage(i, o)
+
+
+class _FakeMessages:
+    def __init__(self, scripted):
+        self._scripted = list(scripted)
+        self.calls = 0
+
+    def create(self, **kw):
+        self.calls += 1
+        return self._scripted.pop(0)
+
+
+class _FakeAnthropic:
+    _script = []
+    last = None
+
+    def __init__(self, *a, **k):
+        self.messages = _FakeMessages(_FakeAnthropic._script)
+        _FakeAnthropic.last = self
+
+
+def _complete_draft():
+    body = "\n\n".join(f"### Section {i}\n" + ("word " * 110) for i in range(1, 6))
+    return (
+        '---\ntitle: "X"\ndate: 2026-06-27\ntags: [peptides]\n'
+        'sources: [1]\nexcerpt: "x"\n---\n\n# X\n\n## The Highlights\n' + body + "\n"
+    )
+
+
+_PAPERS = [{
+    "pmid": "1", "title": "T", "journal": "J", "year": "2026",
+    "authors": ["A"], "doi": None, "url": "https://example.org",
+    "abstract": "abstract text",
+}]
+
+
+class TestWritePostRetry:
+    def test_retries_thin_then_succeeds(self, monkeypatch):
+        _FakeAnthropic._script = [_FakeResp("", 10, 1), _FakeResp(_complete_draft(), 100, 900)]
+        monkeypatch.setattr(m, "Anthropic", _FakeAnthropic)
+        monkeypatch.setattr(m, "DRAFT_RETRY_SLEEP", 0)
+        monkeypatch.setattr(m, "DRAFT_MAX_ATTEMPTS", 3)
+        text, usage = m.write_post(_PAPERS)
+        assert text.startswith("---")
+        assert _FakeAnthropic.last.messages.calls == 2
+        assert usage["output_tokens"] == 901  # summed across attempts
+        m.validate_draft(text)  # the retried draft must pass the validator
+
+    def test_all_thin_returns_last_for_validator(self, monkeypatch):
+        _FakeAnthropic._script = [_FakeResp("", 10, 1)] * 3
+        monkeypatch.setattr(m, "Anthropic", _FakeAnthropic)
+        monkeypatch.setattr(m, "DRAFT_RETRY_SLEEP", 0)
+        monkeypatch.setattr(m, "DRAFT_MAX_ATTEMPTS", 3)
+        text, _ = m.write_post(_PAPERS)
+        assert _FakeAnthropic.last.messages.calls == 3  # exhausted all attempts
+        with pytest.raises(m.DraftTooThinError):
+            m.validate_draft(text)

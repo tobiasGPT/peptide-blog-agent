@@ -1,13 +1,13 @@
 [Unit]
-Description=Schedule the peptide blog agent daily at 06:00 UTC
+Description=Schedule the peptide blog agent every 2 hours
 
 [Timer]
-# Plain wall-clock time. Set the box to UTC (deploy.sh does `timedatectl set-timezone UTC`)
-# so this matches the schedule the agent was written for. If you keep the box on a
-# different timezone, either adjust the time here or, on systemd >= v252, append a
-# timezone:  OnCalendar=*-*-* 06:00:00 UTC
-OnCalendar=*-*-* 06:00:00
-# If the box was asleep/off at 06:00, run as soon as it's back up rather than skipping.
+# Timezone pinned in the unit (systemd >= v252; Ubuntu 22.04+) so the schedule is
+# correct WITHOUT changing the host clock. This box is shared with redlineai.ae —
+# do not run `timedatectl set-timezone` in deploy.sh, that mutates every service
+# and log timestamp on the machine.
+OnCalendar=*-*-* 00/2:00:00 UTC
+# If the box was asleep/off during a slot, run as soon as it's back up rather than skipping.
 Persistent=true
 # Small jitter so multiple agents don't all fire on the exact same second.
 RandomizedDelaySec=120

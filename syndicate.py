@@ -6,7 +6,7 @@ Deliberately decoupled from the content pipeline: it reads from the Supabase
 records the Reddit URL back onto the row so it's idempotent. That means:
 
   - a Reddit failure never blocks or couples with content generation,
-  - re-running it (manually or from the daily cron) retries anything missed,
+  - re-running it (manually or from the scheduled cron) retries anything missed,
   - new channels can be added here without touching main.py.
 
 Run standalone:   python syndicate.py
@@ -34,7 +34,7 @@ REDDIT_PASSWORD      = os.environ.get("REDDIT_PASSWORD")
 REDDIT_SUBREDDIT     = os.environ.get("REDDIT_SUBREDDIT", "Stackalicious")
 REDDIT_USER_AGENT    = f"stackalicious-bot/1.0 by u/{os.environ.get('REDDIT_USERNAME', 'stackalicious')}"
 
-BLOG_SITE_URL = os.environ.get("BLOG_SITE_URL", "https://stackalicious.com")
+BLOG_SITE_URL = os.environ.get("BLOG_SITE_URL", "https://stackalicious.redlineai.ae")
 
 # Only syndicate recent posts — without this, marking today's post as
 # syndicated would make the next run pick up ever-older unsyndicated rows.
@@ -103,7 +103,7 @@ def post_to_reddit(title: str, excerpt: str, site_url: str = BLOG_SITE_URL) -> s
         body = (
             f"{excerpt}\n\n"
             f"---\n"
-            f"*Full post with sources on [Stackalicious]({site_url})*"
+            f"*Full post with sources on [Stacked]({site_url})*"
         )
 
         r = httpx.post(

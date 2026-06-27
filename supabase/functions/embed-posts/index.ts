@@ -62,21 +62,16 @@ async function voyageEmbed(texts: string[], inputType: "document" | "query"): Pr
   return json.data.sort((a: any, b: any) => a.index - b.index).map((d: any) => d.embedding);
 }
 
-// verify_jwt=true already validates the token's signature + expiry before this
-// runs, so trusting the decoded role claim is safe. Robust against key rotation
-// and the legacy-vs-new key formats (exact string match is too brittle).
+// Authorize on an exact service-role key match ONLY. We deliberately do not
+// decode-and-trust the JWT role claim: a base64 decode without signature
+// verification is a full auth bypass (forge an unsigned {"role":"service_role"}
+// token) the instant this function is ever deployed without verify_jwt — and
+// that flag lives outside the repo. The sole legitimate caller (main.py
+// embed_post) sends the service-role key verbatim, so exact match is sufficient.
+// verify_jwt is also pinned in supabase/config.toml as defense in depth.
 function isServiceRole(req: Request): boolean {
   const token = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
-  if (!token) return false;
-  if (SERVICE_KEY && token === SERVICE_KEY) return true;
-  try {
-    const part = token.split(".")[1];
-    if (!part) return false;
-    const payload = JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/")));
-    return payload.role === "service_role";
-  } catch {
-    return false;
-  }
+  return Boolean(SERVICE_KEY) && token === SERVICE_KEY;
 }
 
 Deno.serve(async (req) => {

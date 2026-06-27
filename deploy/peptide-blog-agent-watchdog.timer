@@ -1,0 +1,13 @@
+[Unit]
+Description=Run the peptide-blog-agent dead-man's-switch hourly
+
+[Timer]
+# Hourly at :30 past, pinned to UTC (same host-clock-safe approach as the run
+# timer — the box is shared with redlineai.ae). The :30 offset keeps the check
+# from racing the top-of-hour run slots.
+OnCalendar=*-*-* *:30:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target
